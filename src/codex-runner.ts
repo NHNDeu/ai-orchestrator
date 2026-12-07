@@ -1,18 +1,36 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
+  applyAgyQuotaCooldown,
+  emptyAgyQuota,
   isTodayLocal,
   loadClaudeConfig,
+  parseAgyClaudeModels,
+  parseAgyClaudeUsage,
+  resolveAgyBinary,
+  resolveAgyModelArg,
   resolveClaudeBinary,
+  stripAgyEffortSuffix,
+  type AgyClaudeEnvironmentInfo,
+  type AgyClaudeProbe,
+  type ClaudeBackend,
+  type ClaudeCliEnvironmentInfo,
   type ClaudeEnvironmentInfo,
   type ModelInfo,
 } from "./claude-helpers.js";
 
-export type { ClaudeEnvironmentInfo, ModelInfo } from "./claude-helpers.js";
+export type {
+  AgyClaudeEnvironmentInfo,
+  AgyQuotaInfo,
+  ClaudeBackend,
+  ClaudeCliEnvironmentInfo,
+  ClaudeEnvironmentInfo,
+  ModelInfo,
+} from "./claude-helpers.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -88,10 +106,12 @@ export interface CodexTask {
   batchId: string;
   batchTitle?: string;
   engine: TaskEngine;
+  claudeBackend?: "agy" | "claude-cli";
   name: string;
   role: string;
   prompt: string;
   cwd: string;
+  worktreePath?: string;
   mode: TaskMode;
   worktree: boolean;
   model: string;
@@ -123,10 +143,38 @@ export interface OrchestratorSettings {
   defaultTimeoutSec: number;
   autoRetryOnRateLimit: boolean;
   autoOrchestrate: boolean;
+  autoNotify: boolean;
   routingStrategy: RoutingStrategy;
+  claudeBackend: ClaudeBackend;
   claudeDailyBudgetUsd: number;
   claudeMaxTaskBudgetUsd: number;
   autoFallback: boolean;
+}
+
+export interface PendingNotificationView {
+  id: string;
+  kind: "batch" | "resume";
+  batchId?: string;
+  taskIds: string[];
+  title: string;
+  readyAt: number;
+  ageMs: number;
+}
+
+interface CompletionNotification {
+  id: string;
+  watchId: string;
+  kind: "batch" | "resume";
+  batchId?: string;
+  taskIds: string[];
+  title: string;
+  createdAt: number;
+  readyAt?: number;
+  claimedAt?: number;
+  attempts: number;
+  lastError?: string;
+  deliveredAt?: number;
+  deliveredVia?: "ui" | "poll" | "manual" | "watcher";
 }
 
 export interface CodexEnvironmentInfo {
@@ -135,6 +183,7 @@ export interface CodexEnvironmentInfo {
   loggedIn: boolean;
   loginMessage: string;
   models: ModelInfo[];
+  accessibleSlugs?: string[];
   defaultModel: string;
   defaultEffort: ReasoningEffort;
   quota: CodexQuotaInfo;
@@ -181,17 +230,35 @@ export interface DashboardSnapshot {
     totalCostUsd: number;
   };
   tasks: CodexTask[];
+  pendingNotifications: PendingNotificationView[];
+  deliveredNotificationIds: string[];
   serverTime: number;
 }
 
 interface PersistedState {
   settings?: Partial<OrchestratorSettings>;
   tasks?: CodexTask[];
+  deliveredNotificationIds?: string[];
 }
 
 const MAX_TASKS_STORED = 50;
 const MAX_LOGS_PER_TASK = 80;
 const MAX_FINAL_MSG_IN_SNAPSHOT = 12000;
+
+export function sanitizeWatchId(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return code === "EPERM";
+  }
+}
 
 function codexHomeDir(): string {
   return process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
@@ -239,12 +306,14 @@ function readCodexTomlDefaults(): {
 
 export function loadAvailableModels(): {
   models: ModelInfo[];
+  accessibleSlugs: Set<string>;
   defaultModel: string;
   defaultEffort: ReasoningEffort;
 } {
   const defaults = readCodexTomlDefaults();
   const cachePath = path.join(codexHomeDir(), "models_cache.json");
   const models: ModelInfo[] = [];
+  const accessibleSlugs = new Set<string>();
 
   if (fs.existsSync(cachePath)) {
     try {
@@ -253,12 +322,16 @@ export function loadAvailableModels(): {
           slug?: string;
           display_name?: string;
           visibility?: string;
+          supported_in_api?: boolean;
           default_reasoning_level?: string;
           supported_reasoning_levels?: Array<{ effort?: string }>;
         }>;
       };
       for (const m of parsed.models ?? []) {
         if (!m.slug) continue;
+        if (m.supported_in_api !== false) {
+          accessibleSlugs.add(m.slug);
+        }
         if (m.visibility && m.visibility !== "list") continue;
         models.push({
           slug: m.slug,
@@ -276,9 +349,10 @@ export function loadAvailableModels(): {
   }
 
   if (models.length === 0) {
+    const fallbackSlug = defaults.model || "gpt-6.2-sol";
     models.push({
-      slug: defaults.model || "gpt-6.2-sol",
-      displayName: defaults.model || "GPT-6.2-Sol",
+      slug: fallbackSlug,
+      displayName: fallbackSlug,
       defaultEffort: "medium",
       supportedEfforts: ["low", "medium", "high", "xhigh"],
       engine: "codex",
@@ -295,12 +369,71 @@ export function loadAvailableModels(): {
   const defaultEffort: ReasoningEffort = validEfforts.has(rawEffort)
     ? rawEffort
     : "medium";
-  const defaultModel = defaults.model || models[0].slug;
+  const defaultModel =
+    defaults.model &&
+    (accessibleSlugs.size === 0 || accessibleSlugs.has(defaults.model))
+      ? defaults.model
+      : models[0].slug;
 
-  return { models, defaultModel, defaultEffort };
+  return { models, accessibleSlugs, defaultModel, defaultEffort };
 }
 
-export function resolveCodexBinary(): string | null {
+let cachedAppxCodexExe: string | null = null;
+let appxCheckedAt = 0;
+
+function resolveWindowsStoreCodexExe(forceRefresh = false): string | null {
+  if (process.platform !== "win32") return null;
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    cachedAppxCodexExe &&
+    now - appxCheckedAt < 300_000 &&
+    fs.existsSync(cachedAppxCodexExe)
+  ) {
+    return cachedAppxCodexExe;
+  }
+  appxCheckedAt = now;
+  try {
+    const out = execFileSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object Version, InstallLocation | ConvertTo-Json -Compress",
+      ],
+      { timeout: 4000, windowsHide: true, encoding: "utf8" },
+    ).trim();
+    if (!out) {
+      cachedAppxCodexExe = null;
+      return null;
+    }
+    const parsed = JSON.parse(out) as
+      | { Version?: string; InstallLocation?: string }
+      | Array<{ Version?: string; InstallLocation?: string }>;
+    const items = (Array.isArray(parsed) ? parsed : [parsed])
+      .filter((x) => x && typeof x.InstallLocation === "string" && x.InstallLocation)
+      .sort((a, b) =>
+        compareVersionsDesc(
+          parseVersionTuple(a.Version || "0"),
+          parseVersionTuple(b.Version || "0"),
+        ),
+      );
+    for (const item of items) {
+      const exe = path.join(item.InstallLocation!, "app", "resources", "codex.exe");
+      if (fs.existsSync(exe)) {
+        cachedAppxCodexExe = exe;
+        return exe;
+      }
+    }
+  } catch {
+    // Ignore PowerShell / Appx lookup errors and continue fallback chain
+  }
+  cachedAppxCodexExe = null;
+  return null;
+}
+
+export function resolveCodexBinary(forceRefresh = false): string | null {
   const candidates: string[] = [];
 
   if (
@@ -313,6 +446,11 @@ export function resolveCodexBinary(): string | null {
   const toml = readCodexTomlDefaults();
   if (toml.codexCliPath && fs.existsSync(toml.codexCliPath)) {
     return toml.codexCliPath;
+  }
+
+  const appxExe = resolveWindowsStoreCodexExe(forceRefresh);
+  if (appxExe) {
+    return appxExe;
   }
 
   const windowsApps = path.join(
@@ -415,8 +553,14 @@ function isTransientRateLimitError(msg: string): boolean {
   );
 }
 
+function isUnsupportedCodexModelError(msg: string): boolean {
+  return /model_not_found|model_not_in_accessible_catalog|model is not supported when using Codex with a ChatGPT account/i.test(
+    msg,
+  );
+}
+
 function isQuotaOrAuthFailure(msg: string): boolean {
-  return /401|402|403|429|rate[_ ]?limit|usage[_ ]?limit|quota|limit reached|insufficient|balance|unauthorized|authentication_failed|invalid token|not in accessible|尚未加入/i.test(
+  return /401|402|403|429|rate[_ ]?limit|usage[_ ]?limit|quota|limit reached|insufficient|balance|unauthorized|authentication_failed|invalid token|尚未加入/i.test(
     msg,
   );
 }
@@ -765,28 +909,30 @@ export function analyzeAndRouteDualEngine(
       engine = "claude";
       engineReason = "策略: 仅 Claude";
     } else if (strat === "quality-first") {
+      const clTag = env.claude.activeBackend === "agy" ? "Claude AGY" : "Claude API";
       if (complexity === "deep" && mode !== "review" && claudeReady) {
         engine = "claude";
-        engineReason = "质量优先(深度编码/架构 → Claude)";
+        engineReason = `质量优先(深度编码/架构 → ${clTag})`;
       } else if (codexReady) {
         engine = "codex";
         engineReason = "质量优先(Plus 订阅协同 → GPT)";
       } else if (claudeReady) {
         engine = "claude";
-        engineReason = "跨引擎补位(GPT 不可用 → Claude)";
+        engineReason = `跨引擎补位(GPT 不可用 → ${clTag})`;
       } else {
         engine = "codex";
         engineReason = "默认回落 codex";
       }
     } else {
-      // cost-smart (default): prefer flat-rate GPT Plus, spill over to Claude API when GPT exhausted
+      // cost-smart (default): prefer flat-rate GPT Plus, spill over to Claude (AGY or API) when GPT exhausted
       if (codexReady) {
         engine = "codex";
         const pct = env.codexQuota.effectiveRemainingPct;
         engineReason = `省钱路由(GPT Plus ${pct !== null ? `剩余${pct}%` : "可用"})`;
       } else if (claudeReady) {
         engine = "claude";
-        engineReason = "跨引擎补位(GPT额度耗尽 → Claude API)";
+        const clTag = env.claude.activeBackend === "agy" ? "Claude AGY" : "Claude API";
+        engineReason = `跨引擎补位(GPT额度耗尽 → ${clTag})`;
       } else {
         engine = "codex";
         engineReason = "双引擎均受限";
@@ -799,9 +945,12 @@ export function analyzeAndRouteDualEngine(
 
   if (engine === "claude") {
     const cModels = env.claude.models;
-    const nearDailyCap =
-      env.claude.dailyBudgetUsd > 0 &&
-      env.claude.dailyCostUsd >= env.claude.dailyBudgetUsd * 0.7;
+    const isAgy = env.claude.activeBackend === "agy";
+    const nearCap = isAgy
+      ? env.claude.agy.quota.health === "low" ||
+        env.claude.agy.quota.health === "exhausted"
+      : env.claude.dailyBudgetUsd > 0 &&
+        env.claude.dailyCostUsd >= env.claude.dailyBudgetUsd * 0.7;
 
     let model = input.model || cModels.balanced;
     let effort: ReasoningEffort;
@@ -834,7 +983,7 @@ export function analyzeAndRouteDualEngine(
       effort = "medium";
     } else {
       // deep
-      if (nearDailyCap) {
+      if (nearCap) {
         model = input.model || cModels.balanced;
         effort = "medium";
       } else {
@@ -845,9 +994,10 @@ export function analyzeAndRouteDualEngine(
 
     const clLabel =
       complexity === "fast" ? "轻量" : complexity === "balanced" ? "中等" : "深度";
+    const capLabel = isAgy ? "AGY额度偏低降档" : "日预算接近上限降档";
     const reason =
-      nearDailyCap && complexity === "deep"
-        ? `${engineReason} · 日预算接近上限降档(${clLabel}): ${model}/${effort}`
+      nearCap && complexity === "deep"
+        ? `${engineReason} · ${capLabel}(${clLabel}): ${model}/${effort}`
         : `${engineReason} · 自动(${clLabel}): ${model}/${effort}`;
 
     return {
@@ -919,27 +1069,40 @@ export class CodexOrchestrator {
   private readonly dataDir: string;
   private readonly statePath: string;
   private readonly promptDir: string;
+  private readonly watchesDir: string;
   private tasks: CodexTask[] = [];
   private settings: OrchestratorSettings;
   private activeChildren = new Map<string, ChildProcess>();
   private timers = new Map<string, NodeJS.Timeout>();
+  private postTerminalTimers = new Map<string, NodeJS.Timeout>();
   private retryTimers = new Map<string, NodeJS.Timeout>();
   private waiters = new Set<() => void>();
+  private activeWaitFilters = new Map<symbol, { taskIds?: string[]; batchId?: string }>();
+  private notifications = new Map<string, CompletionNotification>();
+  private deliveredNotificationIds: string[] = [];
   private saveTimer: NodeJS.Timeout | null = null;
 
   private cachedEnv: CodexEnvironmentInfo | null = null;
   private envCheckedAt = 0;
+  private envInFlight: Promise<CodexEnvironmentInfo> | null = null;
   private rateLimitCooldownUntil: number | null = null;
   private claudeCooldownUntil: number | null = null;
+  private agyCooldownUntil: number | null = null;
+  private cachedAgyProbe: AgyClaudeProbe | null = null;
+  private agyModelsCheckedAt = 0;
+  private agyUsageCheckedAt = 0;
+  private agyTextBuffers = new Map<string, string>();
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
     this.statePath = path.join(dataDir, "runs.json");
     this.promptDir = path.join(dataDir, "prompts");
+    this.watchesDir = path.join(dataDir, "watches");
     fs.mkdirSync(this.dataDir, { recursive: true });
     fs.mkdirSync(this.promptDir, { recursive: true });
+    fs.mkdirSync(this.watchesDir, { recursive: true });
 
-    const { defaultModel, defaultEffort } = loadAvailableModels();
+    const { defaultModel, defaultEffort, accessibleSlugs } = loadAvailableModels();
     this.settings = {
       maxConcurrency: 3,
       defaultModel,
@@ -947,13 +1110,37 @@ export class CodexOrchestrator {
       defaultTimeoutSec: 600,
       autoRetryOnRateLimit: true,
       autoOrchestrate: true,
+      autoNotify: true,
       routingStrategy: "cost-smart",
+      claudeBackend: "auto",
       claudeDailyBudgetUsd: 0,
       claudeMaxTaskBudgetUsd: 0,
       autoFallback: true,
     };
 
     this.loadState();
+    if (accessibleSlugs.size > 0 && !accessibleSlugs.has(this.settings.defaultModel)) {
+      this.settings.defaultModel = defaultModel;
+    }
+  }
+
+  private resolveValidCodexModel(
+    requested: string | undefined,
+    accessibleSlugs?: Iterable<string>,
+    preferredFallback?: string,
+  ): { model: string; replacedFrom?: string } {
+    const set = new Set(accessibleSlugs ?? []);
+    let fallback = preferredFallback || this.settings.defaultModel || "gpt-6.2-sol";
+    if (set.size > 0 && !set.has(fallback)) {
+      fallback = set.has(this.settings.defaultModel)
+        ? this.settings.defaultModel
+        : Array.from(set)[0];
+    }
+    if (!requested) return { model: fallback };
+    if (set.size > 0 && !set.has(requested)) {
+      return { model: fallback, replacedFrom: requested };
+    }
+    return { model: requested };
   }
 
   private loadState(): void {
@@ -965,9 +1152,19 @@ export class CodexOrchestrator {
       if (raw.settings) {
         const rawDaily = Number(raw.settings.claudeDailyBudgetUsd);
         const rawTask = Number(raw.settings.claudeMaxTaskBudgetUsd);
+        const rawBackend = raw.settings.claudeBackend;
+        const validBackend: ClaudeBackend =
+          rawBackend === "auto" || rawBackend === "agy" || rawBackend === "claude-cli"
+            ? rawBackend
+            : "auto";
         this.settings = {
           ...this.settings,
           ...raw.settings,
+          claudeBackend: validBackend,
+          autoNotify:
+            raw.settings.autoNotify !== undefined
+              ? Boolean(raw.settings.autoNotify)
+              : this.settings.autoNotify,
           maxConcurrency: Math.min(
             6,
             Math.max(1, Number(raw.settings.maxConcurrency) || 3),
@@ -977,6 +1174,13 @@ export class CodexOrchestrator {
           claudeMaxTaskBudgetUsd:
             Number.isFinite(rawTask) && rawTask >= 0 ? rawTask : 0,
         };
+      }
+      if (Array.isArray(raw.deliveredNotificationIds)) {
+        const deduped = new Set<string>();
+        for (const id of raw.deliveredNotificationIds) {
+          if (typeof id === "string" && id) deduped.add(id);
+        }
+        this.deliveredNotificationIds = Array.from(deduped).slice(-60);
       }
       if (Array.isArray(raw.tasks)) {
         const now = Date.now();
@@ -1023,6 +1227,7 @@ export class CodexOrchestrator {
       const payload: PersistedState = {
         settings: this.settings,
         tasks: this.tasks.slice(0, MAX_TASKS_STORED),
+        deliveredNotificationIds: this.deliveredNotificationIds.slice(-60),
       };
       const tmp = `${this.statePath}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
@@ -1052,13 +1257,112 @@ export class CodexOrchestrator {
     return Math.round(sum * 10000) / 10000;
   }
 
+  private async probeAgyClaude(forceRefresh = false): Promise<AgyClaudeProbe> {
+    const now = Date.now();
+    const agyPath = resolveAgyBinary();
+    if (!agyPath) {
+      const empty: AgyClaudeProbe = {
+        agyPath: null,
+        agyVersion: null,
+        rawSlugs: [],
+        quota: emptyAgyQuota(this.agyCooldownUntil),
+        checkedAt: now,
+      };
+      this.cachedAgyProbe = empty;
+      this.agyModelsCheckedAt = now;
+      this.agyUsageCheckedAt = now;
+      return empty;
+    }
+
+    const prev = this.cachedAgyProbe;
+    const sameBin = prev?.agyPath === agyPath;
+    const needModels =
+      forceRefresh || !sameBin || now - this.agyModelsCheckedAt >= 300_000;
+    const needUsage =
+      forceRefresh || !sameBin || now - this.agyUsageCheckedAt >= 60_000;
+
+    let agyVersion = sameBin ? prev?.agyVersion ?? null : null;
+    let rawSlugs = sameBin ? prev?.rawSlugs ?? [] : [];
+    let quota = sameBin
+      ? applyAgyQuotaCooldown(prev!.quota, this.agyCooldownUntil)
+      : emptyAgyQuota(this.agyCooldownUntil);
+
+    const promises: Array<Promise<void>> = [];
+
+    if (needModels) {
+      promises.push(
+        (async () => {
+          try {
+            const { stdout, stderr } = await execFileAsync(
+              agyPath,
+              ["--version"],
+              { timeout: 6000, windowsHide: true },
+            );
+            const v = (stdout || stderr).trim();
+            if (v) agyVersion = v;
+          } catch {
+            // Keep null or previous version
+          }
+        })(),
+      );
+      promises.push(
+        (async () => {
+          try {
+            const { stdout } = await execFileAsync(agyPath, ["models"], {
+              timeout: 10_000,
+              windowsHide: true,
+            });
+            const parsed = parseAgyClaudeModels(stdout);
+            rawSlugs = parsed.rawSlugs;
+            this.agyModelsCheckedAt = Date.now();
+          } catch {
+            // Keep previous slugs on transient network error if same binary
+            if (!sameBin) rawSlugs = [];
+          }
+        })(),
+      );
+    }
+
+    if (needUsage) {
+      promises.push(
+        (async () => {
+          try {
+            const { stdout } = await execFileAsync(agyPath, ["usage"], {
+              timeout: 10_000,
+              windowsHide: true,
+            });
+            quota = parseAgyClaudeUsage(stdout, this.agyCooldownUntil);
+            this.agyUsageCheckedAt = Date.now();
+          } catch {
+            quota = applyAgyQuotaCooldown(quota, this.agyCooldownUntil);
+          }
+        })(),
+      );
+    }
+
+    if (promises.length > 0) {
+      await Promise.all(promises);
+    }
+
+    const probe: AgyClaudeProbe = {
+      agyPath,
+      agyVersion,
+      rawSlugs,
+      quota,
+      checkedAt: Date.now(),
+    };
+    this.cachedAgyProbe = probe;
+    return probe;
+  }
+
   private buildClaudeEnvSync(
-    claudePath: string | null,
-    claudeVersion: string | null,
+    cliPath: string | null,
+    cliVersion: string | null,
+    agyProbe?: AgyClaudeProbe | null,
   ): ClaudeEnvironmentInfo {
     const cfg = loadClaudeConfig();
     const nowMs = Date.now();
-    const cooldownUntil =
+    const cliCooldownUntil =
       this.claudeCooldownUntil && this.claudeCooldownUntil > nowMs
         ? this.claudeCooldownUntil
         : null;
@@ -1066,28 +1370,28 @@ export class CodexOrchestrator {
     const hasDailyCap = this.settings.claudeDailyBudgetUsd > 0;
     const underBudget =
       !hasDailyCap || dailyCostUsd < this.settings.claudeDailyBudgetUsd;
-    const canAutoUse = Boolean(
-      claudePath && cfg.configured && !cooldownUntil && underBudget,
+    const cliCanAutoUse = Boolean(
+      cliPath && cfg.configured && !cliCooldownUntil && underBudget,
     );
 
-    let summary = "";
-    if (!claudePath) {
-      summary = "未检测到 claude.exe";
+    let cliSummary = "";
+    if (!cliPath) {
+      cliSummary = "未检测到 claude.exe";
     } else if (!cfg.configured) {
-      summary = "未配置 Claude 登录或 API Key";
-    } else if (cooldownUntil) {
-      summary = `API 限流/鉴权冷却中 (至 ${formatResetShort(Math.ceil(cooldownUntil / 1000))})`;
+      cliSummary = "未配置 Claude 登录或 API Key";
+    } else if (cliCooldownUntil) {
+      cliSummary = `API 限流/鉴权冷却中 (至 ${formatResetShort(Math.ceil(cliCooldownUntil / 1000))})`;
     } else if (!underBudget) {
-      summary = `今日已达预算上限 ($${dailyCostUsd.toFixed(2)} / $${this.settings.claudeDailyBudgetUsd.toFixed(2)})`;
+      cliSummary = `今日已达预算上限 ($${dailyCostUsd.toFixed(2)} / $${this.settings.claudeDailyBudgetUsd.toFixed(2)})`;
     } else if (!hasDailyCap) {
-      summary = `就绪 (${cfg.baseUrl || "API"} · 今日 $${dailyCostUsd.toFixed(2)} · 无上限)`;
+      cliSummary = `就绪 (${cfg.baseUrl || "API"} · 今日 $${dailyCostUsd.toFixed(2)} · 无上限)`;
     } else {
-      summary = `就绪 (${cfg.baseUrl || "API"} · 今日 $${dailyCostUsd.toFixed(2)} / $${this.settings.claudeDailyBudgetUsd.toFixed(2)})`;
+      cliSummary = `就绪 (${cfg.baseUrl || "API"} · 今日 $${dailyCostUsd.toFixed(2)} / $${this.settings.claudeDailyBudgetUsd.toFixed(2)})`;
     }
 
-    return {
-      claudePath,
-      claudeVersion,
+    const cliInfo: ClaudeCliEnvironmentInfo = {
+      claudePath: cliPath,
+      claudeVersion: cliVersion,
       configured: cfg.configured,
       baseUrl: cfg.baseUrl,
       models: {
@@ -1096,12 +1400,110 @@ export class CodexOrchestrator {
         deep: cfg.deepModel,
       },
       availableModels: cfg.availableModels,
+      canAutoUse: cliCanAutoUse,
+      cooldownUntil: cliCooldownUntil,
+      summary: cliSummary,
+    };
+
+    const probe = agyProbe ?? this.cachedAgyProbe;
+    const agyPath = probe?.agyPath ?? null;
+    const agyVersion = probe?.agyVersion ?? null;
+    const agyCooldownUntil =
+      this.agyCooldownUntil && this.agyCooldownUntil > nowMs
+        ? this.agyCooldownUntil
+        : null;
+    const agyQuota = applyAgyQuotaCooldown(
+      probe?.quota ?? emptyAgyQuota(agyCooldownUntil),
+      agyCooldownUntil,
+    );
+    const parsedAgyModels = parseAgyClaudeModels(
+      (probe?.rawSlugs ?? []).map((s) => `${s}\t${s}`).join("\n"),
+    );
+    const agyAvailable = Boolean(
+      agyPath && (parsedAgyModels.rawSlugs.length > 0 || agyQuota.available),
+    );
+    const agyCanAutoUse = Boolean(
+      agyAvailable && !agyCooldownUntil && agyQuota.canAutoUse,
+    );
+
+    let agySummary = "";
+    if (!agyPath) {
+      agySummary = "未检测到 agy.exe";
+    } else if (!agyAvailable) {
+      agySummary = "Antigravity CLI 未登录或无可用 Claude 模型";
+    } else if (agyCooldownUntil) {
+      agySummary = `Antigravity 冷却中 (至 ${formatResetShort(Math.ceil(agyCooldownUntil / 1000))})`;
+    } else if (!agyQuota.canAutoUse) {
+      agySummary = `Antigravity 额度不足 (${agyQuota.summary})`;
+    } else {
+      agySummary = `Antigravity (${agyQuota.summary})`;
+    }
+
+    const agyInfo: AgyClaudeEnvironmentInfo = {
+      agyPath,
+      agyVersion,
+      available: agyAvailable,
+      canAutoUse: agyCanAutoUse,
+      models: {
+        fast: parsedAgyModels.fast,
+        balanced: parsedAgyModels.balanced,
+        deep: parsedAgyModels.deep,
+      },
+      availableModels: parsedAgyModels.availableModels,
+      rawSlugs: parsedAgyModels.rawSlugs,
+      quota: agyQuota,
+      cooldownUntil: agyCooldownUntil,
+      summary: agySummary,
+    };
+
+    const backendSetting = this.settings.claudeBackend;
+    let activeBackend: "agy" | "claude-cli" | null = null;
+    if (backendSetting === "agy") {
+      activeBackend = agyInfo.available ? "agy" : null;
+    } else if (backendSetting === "claude-cli") {
+      activeBackend = cliInfo.claudePath && cliInfo.configured ? "claude-cli" : null;
+    } else {
+      if (agyInfo.canAutoUse) activeBackend = "agy";
+      else if (cliInfo.canAutoUse) activeBackend = "claude-cli";
+      else if (agyInfo.available) activeBackend = "agy";
+      else if (cliInfo.claudePath && cliInfo.configured) activeBackend = "claude-cli";
+      else activeBackend = null;
+    }
+
+    const useAgyTop =
+      activeBackend === "agy" ||
+      (activeBackend === null && backendSetting === "agy");
+
+    const canAutoUse =
+      backendSetting === "agy"
+        ? agyInfo.canAutoUse
+        : backendSetting === "claude-cli"
+          ? cliInfo.canAutoUse
+          : agyInfo.canAutoUse || cliInfo.canAutoUse;
+
+    return {
+      claudePath: useAgyTop ? agyInfo.agyPath : cliInfo.claudePath,
+      claudeVersion: useAgyTop
+        ? agyInfo.agyVersion
+          ? `agy ${agyInfo.agyVersion}`
+          : null
+        : cliInfo.claudeVersion,
+      configured: activeBackend !== null,
+      baseUrl: useAgyTop ? "Antigravity" : cliInfo.baseUrl,
+      models: useAgyTop ? agyInfo.models : cliInfo.models,
+      availableModels: useAgyTop
+        ? agyInfo.availableModels
+        : cliInfo.availableModels,
       dailyCostUsd,
       dailyBudgetUsd: this.settings.claudeDailyBudgetUsd,
       maxTaskBudgetUsd: this.settings.claudeMaxTaskBudgetUsd,
-      cooldownUntil,
+      cooldownUntil: useAgyTop ? agyInfo.cooldownUntil : cliInfo.cooldownUntil,
       canAutoUse,
-      summary,
+      summary: useAgyTop ? agyInfo.summary : cliInfo.summary,
+      backendSetting,
+      activeBackend,
+      agy: agyInfo,
+      cli: cliInfo,
     };
   }
 
@@ -1109,81 +1511,119 @@ export class CodexOrchestrator {
     const now = Date.now();
     const quota = readCodexQuota(this.rateLimitCooldownUntil);
 
-    if (!forceRefresh && this.cachedEnv && now - this.envCheckedAt < 30_000) {
+    if (
+      !forceRefresh &&
+      this.cachedEnv &&
+      now - this.envCheckedAt < 30_000 &&
+      (!this.cachedEnv.codexPath || fs.existsSync(this.cachedEnv.codexPath))
+    ) {
       const claude = this.buildClaudeEnvSync(
-        this.cachedEnv.claude.claudePath,
-        this.cachedEnv.claude.claudeVersion,
+        this.cachedEnv.claude.cli.claudePath,
+        this.cachedEnv.claude.cli.claudeVersion,
+        this.cachedAgyProbe,
       );
       this.cachedEnv = { ...this.cachedEnv, quota, claude };
       return this.cachedEnv;
     }
 
-    const { models, defaultModel, defaultEffort } = loadAvailableModels();
-    const codexPath = resolveCodexBinary();
-    let codexVersion: string | null = null;
-    let loggedIn = false;
-    let loginMessage = codexPath ? "未检测" : "未找到 codex.exe";
-
-    if (codexPath) {
-      try {
-        const { stdout, stderr } = await execFileAsync(
-          codexPath,
-          ["--version"],
-          { timeout: 6000, windowsHide: true },
-        );
-        codexVersion = (stdout || stderr).trim();
-      } catch (err) {
-        codexVersion = null;
-        loginMessage = `版本检查失败: ${err instanceof Error ? err.message : String(err)}`;
-      }
-
-      try {
-        const { stdout, stderr } = await execFileAsync(
-          codexPath,
-          ["login", "status"],
-          { timeout: 6000, windowsHide: true },
-        );
-        const combined = `${stdout}\n${stderr}`.trim();
-        loggedIn = /logged in/i.test(combined);
-        loginMessage = combined || (loggedIn ? "Logged in" : "Not logged in");
-      } catch (err: unknown) {
-        const e = err as { stdout?: string; stderr?: string; message?: string };
-        const combined = `${e.stdout ?? ""}\n${e.stderr ?? ""}`.trim();
-        loggedIn = /logged in/i.test(combined);
-        loginMessage = combined || e.message || "login status failed";
-      }
+    if (!forceRefresh && this.envInFlight) {
+      return this.envInFlight;
     }
 
-    const claudePath = resolveClaudeBinary();
-    let claudeVersion: string | null = null;
-    if (claudePath) {
-      try {
-        const { stdout, stderr } = await execFileAsync(
-          claudePath,
-          ["--version"],
-          { timeout: 6000, windowsHide: true },
-        );
-        claudeVersion = (stdout || stderr).trim();
-      } catch {
-        claudeVersion = null;
+    const refreshTask = (async (): Promise<CodexEnvironmentInfo> => {
+      const { models, accessibleSlugs, defaultModel, defaultEffort } =
+        loadAvailableModels();
+      if (
+        accessibleSlugs.size > 0 &&
+        !accessibleSlugs.has(this.settings.defaultModel)
+      ) {
+        this.settings.defaultModel = defaultModel;
+      }
+      const codexPath = resolveCodexBinary(forceRefresh);
+      let codexVersion: string | null = null;
+      let loggedIn = false;
+      let loginMessage = codexPath ? "未检测" : "未找到 codex.exe";
+
+      const cliPath = resolveClaudeBinary();
+      let cliVersion: string | null = null;
+
+      const [agyProbe] = await Promise.all([
+        this.probeAgyClaude(forceRefresh),
+        (async () => {
+          if (!codexPath) return;
+          try {
+            const { stdout, stderr } = await execFileAsync(
+              codexPath,
+              ["--version"],
+              { timeout: 6000, windowsHide: true },
+            );
+            codexVersion = (stdout || stderr).trim();
+          } catch (err) {
+            codexVersion = null;
+            loginMessage = `版本检查失败: ${err instanceof Error ? err.message : String(err)}`;
+          }
+
+          try {
+            const { stdout, stderr } = await execFileAsync(
+              codexPath,
+              ["login", "status"],
+              { timeout: 6000, windowsHide: true },
+            );
+            const combined = `${stdout}\n${stderr}`.trim();
+            loggedIn = /logged in/i.test(combined);
+            loginMessage = combined || (loggedIn ? "Logged in" : "Not logged in");
+          } catch (err: unknown) {
+            const e = err as {
+              stdout?: string;
+              stderr?: string;
+              message?: string;
+            };
+            const combined = `${e.stdout ?? ""}\n${e.stderr ?? ""}`.trim();
+            loggedIn = /logged in/i.test(combined);
+            loginMessage = combined || e.message || "login status failed";
+          }
+        })(),
+        (async () => {
+          if (!cliPath) return;
+          try {
+            const { stdout, stderr } = await execFileAsync(
+              cliPath,
+              ["--version"],
+              { timeout: 6000, windowsHide: true },
+            );
+            cliVersion = (stdout || stderr).trim();
+          } catch {
+            cliVersion = null;
+          }
+        })(),
+      ]);
+
+      const claude = this.buildClaudeEnvSync(cliPath, cliVersion, agyProbe);
+
+      this.cachedEnv = {
+        codexPath,
+        codexVersion,
+        loggedIn,
+        loginMessage,
+        models,
+        accessibleSlugs: Array.from(accessibleSlugs),
+        defaultModel,
+        defaultEffort,
+        quota: readCodexQuota(this.rateLimitCooldownUntil),
+        claude,
+      };
+      this.envCheckedAt = Date.now();
+      return this.cachedEnv;
+    })();
+
+    this.envInFlight = refreshTask;
+    try {
+      return await refreshTask;
+    } finally {
+      if (this.envInFlight === refreshTask) {
+        this.envInFlight = null;
       }
     }
-
-    const claude = this.buildClaudeEnvSync(claudePath, claudeVersion);
-
-    this.cachedEnv = {
-      codexPath,
-      codexVersion,
-      loggedIn,
-      loginMessage,
-      models,
-      defaultModel,
-      defaultEffort,
-      quota,
-      claude,
-    };
-    this.envCheckedAt = now;
-    return this.cachedEnv;
   }
 
   getSettings(): OrchestratorSettings {
@@ -1215,8 +1655,28 @@ export class CodexOrchestrator {
     if (patch.autoOrchestrate !== undefined) {
       this.settings.autoOrchestrate = Boolean(patch.autoOrchestrate);
     }
+    if (patch.autoNotify !== undefined) {
+      this.settings.autoNotify = Boolean(patch.autoNotify);
+    }
     if (patch.routingStrategy !== undefined) {
       this.settings.routingStrategy = patch.routingStrategy;
+    }
+    if (
+      patch.claudeBackend === "auto" ||
+      patch.claudeBackend === "agy" ||
+      patch.claudeBackend === "claude-cli"
+    ) {
+      this.settings.claudeBackend = patch.claudeBackend;
+      if (this.cachedEnv) {
+        this.cachedEnv = {
+          ...this.cachedEnv,
+          claude: this.buildClaudeEnvSync(
+            this.cachedEnv.claude.cli.claudePath,
+            this.cachedEnv.claude.cli.claudeVersion,
+            this.cachedAgyProbe,
+          ),
+        };
+      }
     }
     if (patch.claudeDailyBudgetUsd !== undefined) {
       const val = Number(patch.claudeDailyBudgetUsd);
@@ -1238,15 +1698,66 @@ export class CodexOrchestrator {
     return this.getSettings();
   }
 
+  getDataDir(): string {
+    return this.dataDir;
+  }
+
+  private writeWatchFileAtomic(filePath: string, data: unknown): void {
+    try {
+      fs.mkdirSync(this.watchesDir, { recursive: true });
+      const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
+      fs.renameSync(tmpPath, filePath);
+    } catch {
+      // Best-effort watch signal write
+    }
+  }
+
+  private pruneWatchesDir(): void {
+    try {
+      const entries = fs
+        .readdirSync(this.watchesDir, { withFileTypes: true })
+        .filter(
+          (e) =>
+            e.isFile() &&
+            e.name !== "latest-dispatch.json" &&
+            e.name !== "hook-bindings.json" &&
+            !e.name.endsWith(".tmp"),
+        )
+        .map((e) => {
+          const full = path.join(this.watchesDir, e.name);
+          try {
+            return { full, mtimeMs: fs.statSync(full).mtimeMs };
+          } catch {
+            return { full, mtimeMs: 0 };
+          }
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      if (entries.length > 80) {
+        for (const old of entries.slice(80)) {
+          try {
+            fs.unlinkSync(old.full);
+          } catch {
+            // Ignore unlink error
+          }
+        }
+      }
+    } catch {
+      // Ignore prune error
+    }
+  }
+
   async dispatchBatch(
     inputs: DispatchTaskInput[],
     options?: {
       batchTitle?: string;
       defaultCwd?: string;
       respectQuota?: boolean;
+      notify?: boolean;
     },
   ): Promise<{
     batchId: string;
+    watchId: string;
     tasks: CodexTask[];
     skippedDueToQuota?: boolean;
     quota: CodexQuotaInfo;
@@ -1268,6 +1779,7 @@ export class CodexOrchestrator {
         if (blocked) {
           return {
             batchId: "",
+            watchId: "",
             tasks: [],
             skippedDueToQuota: true,
             quota: env.quota,
@@ -1278,6 +1790,7 @@ export class CodexOrchestrator {
     }
 
     const batchId = `batch_${crypto.randomBytes(4).toString("hex")}`;
+    const watchId = sanitizeWatchId(batchId);
     const created: CodexTask[] = [];
     const now = Date.now();
 
@@ -1296,11 +1809,34 @@ export class CodexOrchestrator {
         settings: this.settings,
       });
 
+      let modelReplacedMsg: string | null = null;
+      if (route.engine === "codex") {
+        const modelCheck = this.resolveValidCodexModel(
+          route.model,
+          env.accessibleSlugs,
+          env.defaultModel,
+        );
+        if (modelCheck.replacedFrom) {
+          route.model = modelCheck.model;
+          route.reason = `${route.reason} · 模型 ${modelCheck.replacedFrom} 不可用→${modelCheck.model}`;
+          modelReplacedMsg = `模型 "${modelCheck.replacedFrom}" 不在当前 ChatGPT 可用目录中，已自动切换为 "${modelCheck.model}"`;
+        }
+      }
+
+      const resolvedClaudeBackend: "agy" | "claude-cli" | undefined =
+        route.engine === "claude"
+          ? env.claude.activeBackend ??
+            (this.settings.claudeBackend === "claude-cli"
+              ? "claude-cli"
+              : "agy")
+          : undefined;
+
       const task: CodexTask = {
         id: `${route.engine === "claude" ? "cld" : "gpt"}_${crypto.randomBytes(4).toString("hex")}`,
         batchId,
         batchTitle: options?.batchTitle,
         engine: route.engine,
+        claudeBackend: resolvedClaudeBackend,
         name:
           item.name.trim() ||
           `${route.engine === "claude" ? "Claude" : "GPT"} Worker ${i + 1}`,
@@ -1338,22 +1874,61 @@ export class CodexOrchestrator {
             kind: "info",
             text: `已入队 [${route.engine.toUpperCase()}] · ${route.reason}`,
           },
+          ...(modelReplacedMsg
+            ? [{ ts: now, kind: "info" as const, text: modelReplacedMsg }]
+            : []),
         ],
       };
       created.push(task);
     }
 
     this.tasks = [...created, ...this.tasks].slice(0, MAX_TASKS_STORED);
+    if (options?.notify !== false && created.length > 0) {
+      const notifId = `batch:${batchId}`;
+      const title =
+        options?.batchTitle?.trim() ||
+        (created.length === 1 ? created[0].name : `${created.length} 个子代理`);
+      const dispatchedAt = Date.now();
+      this.notifications.set(notifId, {
+        id: notifId,
+        watchId,
+        kind: "batch",
+        batchId,
+        taskIds: created.map((t) => t.id),
+        title,
+        createdAt: dispatchedAt,
+        attempts: 0,
+      });
+      this.writeWatchFileAtomic(
+        path.join(this.watchesDir, "latest-dispatch.json"),
+        {
+          watchId,
+          notifId,
+          kind: "batch",
+          batchId,
+          taskIds: created.map((t) => t.id),
+          title,
+          createdAt: dispatchedAt,
+          timeoutSec: Math.max(...created.map((t) => t.timeoutSec), 600),
+        },
+      );
+    }
     this.scheduleSave(true);
     this.pumpQueue();
-    return { batchId, tasks: created, quota: env.quota, claude: env.claude };
+    return {
+      batchId,
+      watchId,
+      tasks: created,
+      quota: env.quota,
+      claude: env.claude,
+    };
   }
 
   async resumeTask(
     taskId: string,
     prompt: string,
-    options?: { steps?: string[]; timeoutSec?: number },
-  ): Promise<CodexTask> {
+    options?: { steps?: string[]; timeoutSec?: number; notify?: boolean },
+  ): Promise<{ task: CodexTask; watchId: string }> {
     const task = this.tasks.find((t) => t.id === taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     if (!task.threadId) {
@@ -1385,9 +1960,37 @@ export class CodexOrchestrator {
       "info",
       `追问 (${task.threadId.slice(0, 8)}): ${truncateText(prompt.replace(/\s+/g, " "), 180)}`,
     );
+    const watchId = sanitizeWatchId(
+      `resume_${task.id}_${Date.now().toString(36)}`,
+    );
+    if (options?.notify !== false) {
+      const notifId = `resume:${task.id}:${Date.now().toString(36)}`;
+      const dispatchedAt = Date.now();
+      this.notifications.set(notifId, {
+        id: notifId,
+        watchId,
+        kind: "resume",
+        taskIds: [task.id],
+        title: task.name,
+        createdAt: dispatchedAt,
+        attempts: 0,
+      });
+      this.writeWatchFileAtomic(
+        path.join(this.watchesDir, "latest-dispatch.json"),
+        {
+          watchId,
+          notifId,
+          kind: "resume",
+          taskIds: [task.id],
+          title: task.name,
+          createdAt: dispatchedAt,
+          timeoutSec: task.timeoutSec,
+        },
+      );
+    }
     this.scheduleSave(true);
     this.pumpQueue();
-    return task;
+    return { task, watchId };
   }
 
   retryTask(taskId: string): CodexTask {
@@ -1404,6 +2007,7 @@ export class CodexOrchestrator {
     task.retryCount = 0;
     for (const s of task.steps) s.status = "pending";
     this.appendLog(task, "info", "用户触发重试");
+    this.refreshCompletionNotifications();
     this.scheduleSave(true);
     this.pumpQueue();
     return task;
@@ -1423,6 +2027,7 @@ export class CodexOrchestrator {
       task.phase = "已取消";
       task.finishedAt = Date.now();
       this.appendLog(task, "info", "任务在排队阶段被取消");
+      this.refreshCompletionNotifications();
       this.scheduleSave(true);
       this.notifyWaiters();
       return true;
@@ -1436,6 +2041,7 @@ export class CodexOrchestrator {
       const child = this.activeChildren.get(taskId);
       if (child) killProcessTree(child);
       this.cleanupTaskTimer(taskId);
+      this.refreshCompletionNotifications();
       this.scheduleSave(true);
       this.notifyWaiters();
       this.pumpQueue();
@@ -1460,6 +2066,7 @@ export class CodexOrchestrator {
     this.tasks = this.tasks.filter(
       (t) => t.status === "running" || t.status === "queued",
     );
+    this.refreshCompletionNotifications();
     this.scheduleSave(true);
     return before - this.tasks.length;
   }
@@ -1480,43 +2087,451 @@ export class CodexOrchestrator {
     filter: { taskIds?: string[]; batchId?: string },
     waitSec = 0,
   ): Promise<CodexTask[]> {
-    const clampedSec = Math.min(45, Math.max(0, waitSec));
-    if (clampedSec <= 0) {
-      return this.getTasks(filter);
+    const clampedSec = Math.min(60, Math.max(0, waitSec));
+    const token = Symbol("waiter");
+    this.activeWaitFilters.set(token, filter);
+    try {
+      if (clampedSec <= 0) {
+        const watched = this.getTasks(filter);
+        this.markNotificationsDeliveredByPoll(watched);
+        return watched;
+      }
+
+      const deadline = Date.now() + clampedSec * 1000;
+      while (true) {
+        const watched = this.getTasks(filter);
+        const anyActive = watched.some(
+          (t) => !this.isTaskDefinitivelyTerminal(t),
+        );
+        if (!anyActive || watched.length === 0) {
+          this.markNotificationsDeliveredByPoll(watched);
+          return watched;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          this.markNotificationsDeliveredByPoll(watched);
+          return watched;
+        }
+        await new Promise<void>((resolve) => {
+          const onWake = () => {
+            clearTimeout(timer);
+            this.waiters.delete(onWake);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            this.waiters.delete(onWake);
+            resolve();
+          }, Math.min(remaining, 1500));
+          this.waiters.add(onWake);
+        });
+      }
+    } finally {
+      this.activeWaitFilters.delete(token);
+    }
+  }
+
+  private isTaskDefinitivelyTerminal(t: CodexTask): boolean {
+    return (
+      t.status === "completed" ||
+      t.status === "cancelled" ||
+      (t.status === "failed" &&
+        !this.activeChildren.has(t.id) &&
+        !this.retryTimers.has(t.id))
+    );
+  }
+
+  private recordDeliveredNotificationId(id: string): void {
+    if (!this.deliveredNotificationIds.includes(id)) {
+      this.deliveredNotificationIds.push(id);
+      if (this.deliveredNotificationIds.length > 60) {
+        this.deliveredNotificationIds = this.deliveredNotificationIds.slice(-60);
+      }
+    }
+  }
+
+  private refreshCompletionNotifications(): void {
+    const now = Date.now();
+    for (const n of this.notifications.values()) {
+      if (n.deliveredAt) continue;
+      const tasks = n.taskIds
+        .map((id) => this.tasks.find((t) => t.id === id))
+        .filter((t): t is CodexTask => Boolean(t));
+      if (tasks.length === 0) {
+        n.deliveredAt = now;
+        n.deliveredVia = "manual";
+        n.claimedAt = undefined;
+        this.recordDeliveredNotificationId(n.id);
+        continue;
+      }
+      const allTerminal = tasks.every((t) => this.isTaskDefinitivelyTerminal(t));
+      const donePath = path.join(this.watchesDir, `${n.watchId}.done.json`);
+      const deliveredPath = path.join(this.watchesDir, `${n.watchId}.delivered`);
+      if (allTerminal) {
+        n.readyAt = n.readyAt ?? now;
+        if (!fs.existsSync(donePath)) {
+          this.writeWatchFileAtomic(donePath, {
+            watchId: n.watchId,
+            notifId: n.id,
+            kind: n.kind,
+            batchId: n.batchId,
+            taskIds: [...n.taskIds],
+            title: n.title,
+            completedAt: n.readyAt,
+            summaryText: this.formatCompletionNotificationText(n, tasks),
+            tasks: tasks.map((t) => ({
+              id: t.id,
+              name: t.name,
+              engine: t.engine,
+              model: t.model,
+              status: t.status,
+              durationSec: t.startedAt
+                ? Math.max(
+                    0,
+                    Math.round(((t.finishedAt ?? now) - t.startedAt) / 1000),
+                  )
+                : 0,
+              costUsd: t.costUsd,
+              changedFiles: [...t.changedFiles],
+              error: t.error,
+            })),
+          });
+          this.pruneWatchesDir();
+        }
+      } else {
+        n.readyAt = undefined;
+        n.claimedAt = undefined;
+        try {
+          if (fs.existsSync(donePath)) fs.unlinkSync(donePath);
+        } catch {
+          // Ignore unlink error
+        }
+        try {
+          if (fs.existsSync(deliveredPath)) fs.unlinkSync(deliveredPath);
+        } catch {
+          // Ignore unlink error
+        }
+      }
     }
 
-    const deadline = Date.now() + clampedSec * 1000;
-    while (true) {
-      const watched = this.getTasks(filter);
-      const anyActive = watched.some(
-        (t) => t.status === "queued" || t.status === "running",
-      );
-      if (!anyActive || watched.length === 0) {
-        return watched;
+    const deliveredEntries = Array.from(this.notifications.values())
+      .filter((n) => n.deliveredAt)
+      .sort((a, b) => (a.deliveredAt ?? 0) - (b.deliveredAt ?? 0));
+    if (deliveredEntries.length > 60) {
+      for (const old of deliveredEntries.slice(0, deliveredEntries.length - 60)) {
+        this.notifications.delete(old.id);
       }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        return watched;
-      }
-      await new Promise<void>((resolve) => {
-        const onWake = () => {
-          clearTimeout(timer);
-          this.waiters.delete(onWake);
-          resolve();
+    }
+  }
+
+  private getWatcherState(watchId: string): "delivered" | "watching" | "none" {
+    const deliveredPath = path.join(this.watchesDir, `${watchId}.delivered`);
+    if (fs.existsSync(deliveredPath)) return "delivered";
+    const watchingPath = path.join(this.watchesDir, `${watchId}.watching`);
+    if (fs.existsSync(watchingPath)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(watchingPath, "utf8")) as {
+          pid?: number;
+          startedAt?: number;
         };
-        const timer = setTimeout(() => {
-          this.waiters.delete(onWake);
-          resolve();
-        }, Math.min(remaining, 1500));
-        this.waiters.add(onWake);
+        const ageMs =
+          typeof raw.startedAt === "number" ? Date.now() - raw.startedAt : 0;
+        if (
+          ageMs < 45 * 60_000 &&
+          typeof raw.pid === "number" &&
+          isPidAlive(raw.pid)
+        ) {
+          return "watching";
+        }
+      } catch {
+        // Stale or corrupt .watching file
+      }
+      try {
+        fs.unlinkSync(watchingPath);
+      } catch {
+        // Ignore unlink error
+      }
+    }
+    return "none";
+  }
+
+  private markWatchDelivered(n: CompletionNotification, now: number): void {
+    const deliveredPath = path.join(this.watchesDir, `${n.watchId}.delivered`);
+    this.writeWatchFileAtomic(deliveredPath, {
+      watchId: n.watchId,
+      deliveredAt: now,
+      via: n.deliveredVia ?? "poll",
+    });
+  }
+
+  private isWatchedByActiveWaiter(n: CompletionNotification): boolean {
+    if (this.activeWaitFilters.size === 0) return false;
+    for (const f of this.activeWaitFilters.values()) {
+      const noFilter = !f.batchId && (!f.taskIds || f.taskIds.length === 0);
+      if (noFilter) return true;
+      if (f.batchId && n.batchId && f.batchId === n.batchId) return true;
+      if (f.taskIds && f.taskIds.length > 0) {
+        const set = new Set(f.taskIds);
+        if (n.taskIds.some((id) => set.has(id))) return true;
+      }
+    }
+    return false;
+  }
+
+  private markNotificationsDeliveredByPoll(watched: CodexTask[]): void {
+    if (watched.length === 0) return;
+    this.refreshCompletionNotifications();
+    const byId = new Map(watched.map((t) => [t.id, t]));
+    let changed = false;
+    const now = Date.now();
+    for (const n of this.notifications.values()) {
+      if (n.deliveredAt) continue;
+      const allWatchedAndTerminal = n.taskIds.every((id) => {
+        const t = byId.get(id);
+        return t ? this.isTaskDefinitivelyTerminal(t) : false;
+      });
+      if (allWatchedAndTerminal) {
+        n.deliveredAt = now;
+        n.deliveredVia = "poll";
+        n.claimedAt = undefined;
+        this.recordDeliveredNotificationId(n.id);
+        this.markWatchDelivered(n, now);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.scheduleSave(true);
+    }
+  }
+
+  getPendingNotifications(now = Date.now()): PendingNotificationView[] {
+    this.refreshCompletionNotifications();
+    if (!this.settings.autoNotify) return [];
+    const out: PendingNotificationView[] = [];
+    let changed = false;
+    for (const n of this.notifications.values()) {
+      if (n.deliveredAt) continue;
+      const ws = this.getWatcherState(n.watchId);
+      if (ws === "delivered") {
+        n.deliveredAt = now;
+        n.deliveredVia = "watcher";
+        n.claimedAt = undefined;
+        this.recordDeliveredNotificationId(n.id);
+        changed = true;
+        continue;
+      }
+      if (ws === "watching") continue;
+      if (n.readyAt === undefined) continue;
+      if (n.attempts >= 5) continue;
+      if (this.isWatchedByActiveWaiter(n)) continue;
+      const ageMs = now - n.readyAt;
+      if (ageMs < 1200) continue;
+      if (n.claimedAt && now - n.claimedAt <= 15_000) continue;
+      out.push({
+        id: n.id,
+        kind: n.kind,
+        batchId: n.batchId,
+        taskIds: [...n.taskIds],
+        title: n.title,
+        readyAt: n.readyAt,
+        ageMs,
       });
     }
+    if (changed) {
+      this.scheduleSave(true);
+    }
+    out.sort((a, b) => a.readyAt - b.readyAt);
+    return out;
+  }
+
+  getDeliveredNotificationIds(): string[] {
+    return [...this.deliveredNotificationIds];
+  }
+
+  private formatCompletionNotificationText(
+    n: CompletionNotification,
+    tasks: CodexTask[],
+  ): string {
+    const fmtDur = (t: CodexTask): string => {
+      if (!t.startedAt) return "-";
+      const sec = Math.max(
+        0,
+        Math.round(((t.finishedAt ?? Date.now()) - t.startedAt) / 1000),
+      );
+      if (sec < 60) return `${sec}s`;
+      return `${Math.floor(sec / 60)}m${sec % 60}s`;
+    };
+
+    if (tasks.length === 1) {
+      const t = tasks[0];
+      const eng = t.engine === "claude" ? "Claude" : "GPT";
+      const dur = fmtDur(t);
+      const costPart =
+        typeof t.costUsd === "number" && t.costUsd > 0
+          ? ` · $${t.costUsd.toFixed(4)}`
+          : "";
+      if (t.status === "completed") {
+        const filesPart =
+          t.changedFiles.length > 0
+            ? ` · 改动 ${t.changedFiles.length} 个文件`
+            : "";
+        return `[AI Orchestrator] 子代理「${t.name}」已完成（${eng} · ${dur}${costPart}${filesPart}）\n请调用 \`workers_status\`（taskIds: ["${t.id}"], waitSec: 0）获取完整结果并向用户简洁汇报。`;
+      }
+      const statusWord = t.status === "cancelled" ? "已取消" : "执行失败";
+      const shortErr = t.error
+        ? ` · ${truncateText(t.error.replace(/\s+/g, " "), 80)}`
+        : "";
+      return `[AI Orchestrator] 子代理「${t.name}」${statusWord}（${eng} · ${dur}${shortErr}）\n请调用 \`workers_status\`（taskIds: ["${t.id}"], waitSec: 0）查看详情并决定重试或原生处理。`;
+    }
+
+    const okCount = tasks.filter((t) => t.status === "completed").length;
+    const failCount = tasks.filter((t) => t.status === "failed").length;
+    const cancelCount = tasks.filter((t) => t.status === "cancelled").length;
+    const extraParts: string[] = [];
+    if (failCount > 0) extraParts.push(`失败 ${failCount}`);
+    if (cancelCount > 0) extraParts.push(`取消 ${cancelCount}`);
+    const failPart = extraParts.length > 0 ? ` · ${extraParts.join(" · ")}` : "";
+    const minStart = tasks.reduce(
+      (min, t) => (t.startedAt && t.startedAt < min ? t.startedAt : min),
+      Infinity,
+    );
+    const maxFinish = tasks.reduce(
+      (max, t) => (t.finishedAt && t.finishedAt > max ? t.finishedAt : max),
+      0,
+    );
+    const maxDurSec =
+      Number.isFinite(minStart) && maxFinish > minStart
+        ? Math.round((maxFinish - minStart) / 1000)
+        : 0;
+    const maxDur =
+      maxDurSec >= 60
+        ? `${Math.floor(maxDurSec / 60)}m${maxDurSec % 60}s`
+        : `${maxDurSec}s`;
+
+    const lines = [
+      `[AI Orchestrator] 批次「${n.title}」已结束（完成 ${okCount}/${tasks.length}${failPart} · 用时 ${maxDur}）`,
+      ...tasks.map((t) => {
+        const eng = t.engine === "claude" ? "Claude" : "GPT";
+        const statusZh =
+          t.status === "completed"
+            ? "已完成"
+            : t.status === "cancelled"
+              ? "已取消"
+              : "失败";
+        const costPart =
+          typeof t.costUsd === "number" && t.costUsd > 0
+            ? ` · $${t.costUsd.toFixed(4)}`
+            : "";
+        return `- ${t.name} (${eng} · ${statusZh} · ${fmtDur(t)}${costPart})`;
+      }),
+    ];
+    if (n.batchId) {
+      lines.push(
+        `请调用 \`workers_status\`（batchId: "${n.batchId}", waitSec: 0）获取完整结果并向用户简洁汇报。`,
+      );
+    } else {
+      lines.push(
+        `请调用 \`workers_status\`（taskIds: ${JSON.stringify(n.taskIds)}, waitSec: 0）获取完整结果并向用户简洁汇报。`,
+      );
+    }
+    return lines.join("\n");
+  }
+
+  claimNotification(id: string): {
+    claimed: boolean;
+    id: string;
+    text?: string;
+    reason?: string;
+  } {
+    this.refreshCompletionNotifications();
+    if (!this.settings.autoNotify) {
+      return { claimed: false, id, reason: "autoNotify disabled" };
+    }
+    const n = this.notifications.get(id);
+    if (!n) {
+      return { claimed: false, id, reason: "not found" };
+    }
+    if (n.deliveredAt) {
+      return { claimed: false, id, reason: "already delivered" };
+    }
+    if (n.readyAt === undefined) {
+      return { claimed: false, id, reason: "not ready" };
+    }
+    if (n.attempts >= 5) {
+      return { claimed: false, id, reason: "max attempts reached" };
+    }
+    if (this.isWatchedByActiveWaiter(n)) {
+      return { claimed: false, id, reason: "watched by active waiter" };
+    }
+    const now = Date.now();
+    if (n.claimedAt && now - n.claimedAt <= 15_000) {
+      return { claimed: false, id, reason: "already claimed" };
+    }
+    const tasks = n.taskIds
+      .map((tid) => this.tasks.find((t) => t.id === tid))
+      .filter((t): t is CodexTask => Boolean(t));
+    if (tasks.length === 0) {
+      return { claimed: false, id, reason: "tasks missing" };
+    }
+
+    n.claimedAt = now;
+    n.attempts += 1;
+    return {
+      claimed: true,
+      id,
+      text: this.formatCompletionNotificationText(n, tasks),
+    };
+  }
+
+  ackNotification(id: string, via: "ui" | "manual" = "ui"): boolean {
+    const now = Date.now();
+    const n = this.notifications.get(id);
+    if (!n) {
+      this.recordDeliveredNotificationId(id);
+      this.scheduleSave(true);
+      return false;
+    }
+    n.deliveredAt = now;
+    n.deliveredVia = via;
+    n.claimedAt = undefined;
+    this.recordDeliveredNotificationId(id);
+    this.markWatchDelivered(n, now);
+    this.scheduleSave(true);
+    return true;
+  }
+
+  nackNotification(id: string, error?: string): boolean {
+    const n = this.notifications.get(id);
+    if (!n) return false;
+    n.claimedAt = undefined;
+    if (error) n.lastError = error;
+    return true;
+  }
+
+  ackNotificationsForTask(taskId: string): number {
+    let count = 0;
+    const now = Date.now();
+    for (const n of this.notifications.values()) {
+      if (!n.deliveredAt && n.taskIds.includes(taskId)) {
+        n.deliveredAt = now;
+        n.deliveredVia = "manual";
+        n.claimedAt = undefined;
+        this.recordDeliveredNotificationId(n.id);
+        this.markWatchDelivered(n, now);
+        count++;
+      }
+    }
+    if (count > 0) {
+      this.scheduleSave(true);
+    }
+    return count;
   }
 
   async getSnapshot(options?: {
     includeLogs?: boolean;
     taskLimit?: number;
   }): Promise<DashboardSnapshot> {
+    const now = Date.now();
+    const pendingNotifications = this.getPendingNotifications(now);
     const env = await this.getEnvironment(false);
     const includeLogs = options?.includeLogs ?? true;
     const limit = options?.taskLimit ?? 30;
@@ -1582,7 +2597,9 @@ export class CodexOrchestrator {
         totalCostUsd: Math.round(totalCostUsd * 10000) / 10000,
       },
       tasks,
-      serverTime: Date.now(),
+      pendingNotifications,
+      deliveredNotificationIds: this.getDeliveredNotificationIds(),
+      serverTime: now,
     };
   }
 
@@ -1619,7 +2636,10 @@ export class CodexOrchestrator {
   private async startCodexTask(task: CodexTask): Promise<void> {
     if (task.status !== "queued") return;
 
-    const env = await this.getEnvironment(false);
+    let env = await this.getEnvironment(false);
+    if (!env.codexPath || !fs.existsSync(env.codexPath)) {
+      env = await this.getEnvironment(true);
+    }
     if (!env.codexPath) {
       task.status = "failed";
       task.phase = "未找到 codex.exe";
@@ -1627,6 +2647,7 @@ export class CodexOrchestrator {
         "未能定位 codex.exe。请确认已安装 Codex Desktop 或 `@openai/codex` CLI。";
       task.finishedAt = Date.now();
       this.appendLog(task, "error", task.error);
+      this.refreshCompletionNotifications();
       this.scheduleSave(true);
       this.notifyWaiters();
       return;
@@ -1638,6 +2659,7 @@ export class CodexOrchestrator {
       task.error = `Working directory does not exist: ${task.cwd}`;
       task.finishedAt = Date.now();
       this.appendLog(task, "error", task.error);
+      this.refreshCompletionNotifications();
       this.scheduleSave(true);
       this.notifyWaiters();
       return;
@@ -1660,6 +2682,20 @@ export class CodexOrchestrator {
       finalPrompt = `Please read and execute the complete instructions in "${promptFile}".`;
     } else if (finalPrompt.startsWith("-")) {
       finalPrompt = `\n${finalPrompt}`;
+    }
+
+    const modelCheck = this.resolveValidCodexModel(
+      task.model,
+      env.accessibleSlugs,
+      env.defaultModel,
+    );
+    if (modelCheck.replacedFrom) {
+      task.model = modelCheck.model;
+      this.appendLog(
+        task,
+        "info",
+        `模型 "${modelCheck.replacedFrom}" 不在当前可用目录中，已自动切换为 "${modelCheck.model}"`,
+      );
     }
 
     const args: string[] = ["exec"];
@@ -1715,7 +2751,7 @@ export class CodexOrchestrator {
       const lines = stdoutBuf.split(/\r?\n/);
       stdoutBuf = lines.pop() ?? "";
       for (const line of lines) {
-        this.processCodexJsonLine(task, line);
+        this.processCodexJsonLine(task, line, child, lastMsgFile);
       }
     });
 
@@ -1733,7 +2769,7 @@ export class CodexOrchestrator {
       this.cleanupTaskTimer(task.id);
 
       if (stdoutBuf.trim()) {
-        this.processCodexJsonLine(task, stdoutBuf);
+        this.processCodexJsonLine(task, stdoutBuf, child, lastMsgFile);
       }
 
       if (!task.finalMessage && fs.existsSync(lastMsgFile)) {
@@ -1758,12 +2794,25 @@ export class CodexOrchestrator {
     if (task.status !== "queued") return;
 
     const env = await this.getEnvironment(false);
-    if (!env.claude.claudePath) {
+    const backend: "agy" | "claude-cli" =
+      task.claudeBackend ||
+      env.claude.activeBackend ||
+      (env.claude.agy.available ? "agy" : "claude-cli");
+    task.claudeBackend = backend;
+
+    if (backend === "agy") {
+      await this.startAgyClaudeTask(task, env);
+      return;
+    }
+
+    const cliPath = env.claude.cli.claudePath;
+    if (!cliPath) {
       task.status = "failed";
       task.phase = "未找到 claude.exe";
       task.error = "未能定位 Claude Code CLI (claude.exe)。";
       task.finishedAt = Date.now();
       this.appendLog(task, "error", task.error);
+      this.refreshCompletionNotifications();
       this.scheduleSave(true);
       this.notifyWaiters();
       return;
@@ -1775,6 +2824,7 @@ export class CodexOrchestrator {
       task.error = `Working directory does not exist: ${task.cwd}`;
       task.finishedAt = Date.now();
       this.appendLog(task, "error", task.error);
+      this.refreshCompletionNotifications();
       this.scheduleSave(true);
       this.notifyWaiters();
       return;
@@ -1798,13 +2848,16 @@ export class CodexOrchestrator {
 
     const permMode = task.mode === "workspace-write" ? "acceptEdits" : "plan";
     const claudeEffort = task.effort === "xhigh" ? "high" : task.effort;
+    const cliModel = stripAgyEffortSuffix(
+      task.model || env.claude.cli.models.balanced,
+    );
     const args: string[] = [
       "-p",
       "--output-format",
       "stream-json",
       "--verbose",
       "--model",
-      task.model || env.claude.models.balanced,
+      cliModel,
       "--effort",
       claudeEffort,
       "--permission-mode",
@@ -1819,11 +2872,11 @@ export class CodexOrchestrator {
     }
 
     if (
-      env.claude.models.balanced &&
-      task.model &&
-      task.model !== env.claude.models.balanced
+      env.claude.cli.models.balanced &&
+      cliModel &&
+      cliModel !== env.claude.cli.models.balanced
     ) {
-      args.push("--fallback-model", env.claude.models.balanced);
+      args.push("--fallback-model", env.claude.cli.models.balanced);
     }
 
     if (task.worktree) {
@@ -1853,13 +2906,14 @@ export class CodexOrchestrator {
     this.appendLog(
       task,
       "info",
-      `启动 Claude 进程 (${useResume ? "resume" : permMode}, model=${task.model}, effort=${claudeEffort}, ${budgetLabel})`,
+      `启动 Claude API 进程 (${useResume ? "resume" : permMode}, model=${cliModel}, effort=${claudeEffort}, ${budgetLabel})`,
     );
 
-    const child = spawn(env.claude.claudePath, args, {
+    const child = spawn(cliPath, args, {
       cwd: task.cwd,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
+      env: { ...process.env, ORCHESTRATOR_WORKER: "1" },
     });
     this.activeChildren.set(task.id, child);
     this.armTimeout(task, child);
@@ -1897,6 +2951,174 @@ export class CodexOrchestrator {
     });
   }
 
+  private async startAgyClaudeTask(
+    task: CodexTask,
+    env: CodexEnvironmentInfo,
+  ): Promise<void> {
+    const agyPath = env.claude.agy.agyPath;
+    if (!agyPath) {
+      task.status = "failed";
+      task.phase = "未找到 agy.exe";
+      task.error =
+        "未能定位 Antigravity CLI (agy.exe)。请运行官方安装脚本或在设置中切换为 Claude API。";
+      task.finishedAt = Date.now();
+      this.appendLog(task, "error", task.error);
+      this.refreshCompletionNotifications();
+      this.scheduleSave(true);
+      this.notifyWaiters();
+      return;
+    }
+
+    if (!fs.existsSync(task.cwd)) {
+      task.status = "failed";
+      task.phase = "工作目录不存在";
+      task.error = `Working directory does not exist: ${task.cwd}`;
+      task.finishedAt = Date.now();
+      this.appendLog(task, "error", task.error);
+      this.refreshCompletionNotifications();
+      this.scheduleSave(true);
+      this.notifyWaiters();
+      return;
+    }
+
+    task.status = "running";
+    task.startedAt = Date.now();
+    task.progress = Math.max(task.progress, 5);
+    task.phase = "启动 Antigravity Claude 会话...";
+    this.scheduleSave();
+
+    const isGit = await isGitRepository(task.cwd);
+    const useResume = Boolean(task.threadId);
+    let runCwd = task.cwd;
+
+    if (task.worktree) {
+      if (isGit && task.mode === "workspace-write") {
+        if (useResume && task.worktreePath && fs.existsSync(task.worktreePath)) {
+          runCwd = task.worktreePath;
+        } else {
+          const wtRoot = path.join(this.dataDir, "worktrees");
+          const wtDir = path.join(wtRoot, task.id);
+          try {
+            fs.mkdirSync(wtRoot, { recursive: true });
+            await execFileAsync(
+              "git",
+              ["-C", task.cwd, "worktree", "add", "--detach", wtDir, "HEAD"],
+              { timeout: 15_000, windowsHide: true },
+            );
+            task.worktreePath = wtDir;
+            runCwd = wtDir;
+            this.appendLog(task, "info", `已创建隔离 Git Worktree: ${wtDir}`);
+          } catch (err) {
+            this.appendLog(
+              task,
+              "info",
+              `创建 Git Worktree 失败，回退主目录执行: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+      } else {
+        this.appendLog(
+          task,
+          "info",
+          isGit
+            ? "read-only/plan 模式无需 worktree，已跳过"
+            : "当前目录非 Git 仓库，已自动跳过 worktree",
+        );
+      }
+    }
+
+    const workerGuard =
+      "[Worker Mode] You are running as a delegated subagent inside AI Orchestrator. Complete the task directly using local tools; do NOT call ai-orchestrator_hub MCP tools (dispatch_workers, open_dashboard, etc.) or spawn nested orchestrators.";
+    let finalPrompt = `${workerGuard}\n\n${this.buildEffectivePrompt(task)}`;
+    if (finalPrompt.length > 20_000) {
+      const promptFile = path.join(this.promptDir, `${task.id}.prompt.md`);
+      fs.writeFileSync(promptFile, finalPrompt, "utf8");
+      finalPrompt = `${workerGuard}\n\nPlease read and execute the complete instructions in "${promptFile}".`;
+    }
+
+    const { modelArg, effortArg } = resolveAgyModelArg(
+      task.model,
+      task.effort,
+      env.claude.agy.rawSlugs,
+      env.claude.agy.models.balanced,
+    );
+
+    const args: string[] = [
+      "-p",
+      finalPrompt,
+      "--output-format",
+      "stream-json",
+      "--model",
+      modelArg,
+      "--effort",
+      effortArg,
+      "--print-timeout",
+      `${task.timeoutSec}s`,
+    ];
+
+    if (task.mode === "workspace-write") {
+      args.push("--dangerously-skip-permissions");
+    } else {
+      args.push("--mode", "plan");
+    }
+
+    if (useResume && task.threadId) {
+      args.push("--resume", task.threadId);
+    }
+
+    this.appendLog(
+      task,
+      "info",
+      `启动 Antigravity Claude 进程 (${useResume ? "resume" : task.mode}, model=${modelArg}, effort=${effortArg}, $0 订阅额度)`,
+    );
+
+    this.agyTextBuffers.set(task.id, "");
+    const child = spawn(agyPath, args, {
+      cwd: runCwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      env: { ...process.env, ORCHESTRATOR_WORKER: "1" },
+    });
+    this.activeChildren.set(task.id, child);
+    this.armTimeout(task, child);
+
+    let stdoutBuf = "";
+    let stderrText = "";
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdoutBuf += chunk.toString("utf8");
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() ?? "";
+      for (const line of lines) {
+        this.processAgyJsonLine(task, line, child);
+      }
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrText += chunk.toString("utf8");
+      if (stderrText.length > 8000) stderrText = stderrText.slice(-8000);
+    });
+
+    child.on("error", (err) => {
+      this.agyTextBuffers.delete(task.id);
+      this.handleSpawnError(task, err);
+    });
+
+    child.on("close", (code) => {
+      this.activeChildren.delete(task.id);
+      this.cleanupTaskTimer(task.id);
+
+      if (stdoutBuf.trim()) {
+        this.processAgyJsonLine(task, stdoutBuf, child);
+      }
+      this.agyTextBuffers.delete(task.id);
+      // Invalidate agy usage cache so next refresh picks up updated remaining quota
+      this.agyUsageCheckedAt = 0;
+
+      this.finalizeChildExit(task, code, stderrText, env);
+    });
+  }
+
   private armTimeout(task: CodexTask, child: ChildProcess): void {
     const timeoutTimer = setTimeout(() => {
       if (task.status === "running") {
@@ -1913,6 +3135,34 @@ export class CodexOrchestrator {
     this.timers.set(task.id, timeoutTimer);
   }
 
+  private armPostTerminalExitGrace(
+    task: CodexTask,
+    child?: ChildProcess,
+    lastMsgFile?: string,
+  ): void {
+    if (!child || !this.activeChildren.has(task.id)) return;
+    if (this.postTerminalTimers.has(task.id)) return;
+    const graceTimer = setTimeout(() => {
+      this.postTerminalTimers.delete(task.id);
+      if (!this.activeChildren.has(task.id)) return;
+      if (!task.finalMessage && lastMsgFile && fs.existsSync(lastMsgFile)) {
+        try {
+          const fallback = fs.readFileSync(lastMsgFile, "utf8").trim();
+          if (fallback) task.finalMessage = fallback;
+        } catch {
+          // Ignore
+        }
+      }
+      this.appendLog(
+        task,
+        "info",
+        "终态事件已接收，清理残留子进程句柄以释放并发槽位",
+      );
+      killProcessTree(child);
+    }, 5000);
+    this.postTerminalTimers.set(task.id, graceTimer);
+  }
+
   private handleSpawnError(task: CodexTask, err: Error): void {
     this.activeChildren.delete(task.id);
     this.cleanupTaskTimer(task.id);
@@ -1922,6 +3172,7 @@ export class CodexOrchestrator {
       task.error = err.message;
       task.finishedAt = Date.now();
       this.appendLog(task, "error", `Spawn error: ${err.message}`);
+      this.refreshCompletionNotifications();
       this.scheduleSave(true);
       this.notifyWaiters();
       this.pumpQueue();
@@ -1935,6 +3186,7 @@ export class CodexOrchestrator {
     env: CodexEnvironmentInfo,
   ): void {
     if (task.status === "cancelled") {
+      this.refreshCompletionNotifications();
       this.notifyWaiters();
       this.pumpQueue();
       return;
@@ -1960,57 +3212,161 @@ export class CodexOrchestrator {
     if (task.status === "failed") {
       const errMsg = task.error || stderrText.trim() || "Unknown error";
 
-      if (isQuotaOrAuthFailure(errMsg)) {
-        if (task.engine === "codex") {
-          this.rateLimitCooldownUntil = Date.now() + 10 * 60_000;
-        } else {
-          this.claudeCooldownUntil = Date.now() + 10 * 60_000;
-        }
-      }
-
-      // Cross-engine automatic failover if enabled and first failure
       if (
-        this.settings.autoFallback &&
+        task.engine === "codex" &&
         task.retryCount === 0 &&
-        this.settings.routingStrategy !== "codex-only" &&
-        this.settings.routingStrategy !== "claude-only"
+        isUnsupportedCodexModelError(errMsg)
       ) {
-        const otherEngine: TaskEngine =
-          task.engine === "codex" ? "claude" : "codex";
-        const freshQuota = readCodexQuota(this.rateLimitCooldownUntil);
-        const freshClaude = this.buildClaudeEnvSync(
-          env.claude.claudePath,
-          env.claude.claudeVersion,
-        );
-        const otherReady =
-          otherEngine === "claude"
-            ? freshClaude.canAutoUse
-            : Boolean(env.codexPath && env.loggedIn && freshQuota.canAutoUse);
-
-        if (otherReady && isQuotaOrAuthFailure(errMsg)) {
-          const fromEngine = task.engine;
-          task.engine = otherEngine;
+        const fresh = loadAvailableModels();
+        const freshBin = resolveCodexBinary(true);
+        this.cachedEnv = null;
+        if (
+          fresh.accessibleSlugs.size > 0 &&
+          !fresh.accessibleSlugs.has(this.settings.defaultModel)
+        ) {
+          this.settings.defaultModel = fresh.defaultModel;
+        }
+        const validNext = this.resolveValidCodexModel(
+          fresh.defaultModel,
+          fresh.accessibleSlugs,
+          fresh.defaultModel,
+        ).model;
+        const binChanged = Boolean(freshBin && freshBin !== env.codexPath);
+        const modelChanged = Boolean(validNext && validNext !== task.model);
+        if (binChanged || modelChanged) {
+          const prevModel = task.model;
+          task.model = validNext || task.model;
           task.threadId = undefined;
           task.retryCount = 1;
           task.status = "queued";
           task.progress = 4;
           task.error = undefined;
           task.finishedAt = undefined;
-          task.model =
-            otherEngine === "claude"
-              ? freshClaude.models.balanced
-              : this.settings.defaultModel;
-          task.effort = otherEngine === "claude" ? "medium" : task.effort;
-          task.phase = `自动故障切换 → ${otherEngine === "claude" ? "Claude" : "GPT"}`;
-          task.routeReason = `故障切换(${fromEngine} → ${otherEngine})`;
+          task.phase = `刷新客户端/模型目录后重试 (${task.model})`;
           this.appendLog(
             task,
             "info",
-            `自动故障切换: ${fromEngine} 失败 (${truncateText(errMsg, 120)})，改派 ${otherEngine}/${task.model}`,
+            `检测到模型或客户端版本不匹配 (${prevModel})，已刷新环境并改用 ${task.model} 自动重试`,
           );
           this.scheduleSave(true);
           this.pumpQueue();
           return;
+        }
+      }
+
+      if (isQuotaOrAuthFailure(errMsg)) {
+        if (task.engine === "codex") {
+          this.rateLimitCooldownUntil = Date.now() + 10 * 60_000;
+        } else if (task.claudeBackend === "agy") {
+          this.agyCooldownUntil = Date.now() + 10 * 60_000;
+        } else {
+          this.claudeCooldownUntil = Date.now() + 10 * 60_000;
+        }
+      }
+
+      // Cross-engine / cross-backend automatic failover if enabled and first failure
+      if (
+        this.settings.autoFallback &&
+        task.retryCount === 0 &&
+        (isQuotaOrAuthFailure(errMsg) || isUnsupportedCodexModelError(errMsg))
+      ) {
+        const freshQuota = readCodexQuota(this.rateLimitCooldownUntil);
+        const freshClaude = this.buildClaudeEnvSync(
+          env.claude.cli.claudePath,
+          env.claude.cli.claudeVersion,
+          this.cachedAgyProbe,
+        );
+        const codexReady = Boolean(
+          env.codexPath && env.loggedIn && freshQuota.canAutoUse,
+        );
+
+        if (task.engine === "codex") {
+          if (
+            this.settings.routingStrategy !== "codex-only" &&
+            freshClaude.canAutoUse
+          ) {
+            task.engine = "claude";
+            task.claudeBackend = freshClaude.activeBackend ?? undefined;
+            task.threadId = undefined;
+            task.retryCount = 1;
+            task.status = "queued";
+            task.progress = 4;
+            task.error = undefined;
+            task.finishedAt = undefined;
+            task.model = freshClaude.models.balanced;
+            task.effort = "medium";
+            const clTag =
+              task.claudeBackend === "agy" ? "Claude (AGY)" : "Claude (API)";
+            task.phase = `自动故障切换 → ${clTag}`;
+            task.routeReason = `故障切换(codex → ${clTag})`;
+            this.appendLog(
+              task,
+              "info",
+              `自动故障切换: codex 失败 (${truncateText(errMsg, 120)})，改派 ${clTag}/${task.model}`,
+            );
+            this.scheduleSave(true);
+            this.pumpQueue();
+            return;
+          }
+        } else if (task.engine === "claude") {
+          const fromBackend = task.claudeBackend || "claude-cli";
+          if (
+            this.settings.routingStrategy !== "claude-only" &&
+            codexReady
+          ) {
+            task.engine = "codex";
+            task.claudeBackend = undefined;
+            task.threadId = undefined;
+            task.retryCount = 1;
+            task.status = "queued";
+            task.progress = 4;
+            task.error = undefined;
+            task.finishedAt = undefined;
+            task.model = this.settings.defaultModel;
+            task.phase = "自动故障切换 → GPT";
+            task.routeReason = `故障切换(claude:${fromBackend} → codex)`;
+            this.appendLog(
+              task,
+              "info",
+              `自动故障切换: Claude (${fromBackend}) 失败 (${truncateText(errMsg, 120)})，改派 codex/${task.model}`,
+            );
+            this.scheduleSave(true);
+            this.pumpQueue();
+            return;
+          }
+
+          if (this.settings.claudeBackend === "auto") {
+            const altBackend: "agy" | "claude-cli" =
+              fromBackend === "agy" ? "claude-cli" : "agy";
+            const altReady =
+              altBackend === "agy"
+                ? freshClaude.agy.canAutoUse
+                : freshClaude.cli.canAutoUse;
+            if (altReady) {
+              task.claudeBackend = altBackend;
+              task.threadId = undefined;
+              task.retryCount = 1;
+              task.status = "queued";
+              task.progress = 4;
+              task.error = undefined;
+              task.finishedAt = undefined;
+              task.model =
+                altBackend === "agy"
+                  ? freshClaude.agy.models.balanced
+                  : freshClaude.cli.models.balanced;
+              const altTag = altBackend === "agy" ? "Claude (AGY)" : "Claude (API)";
+              task.phase = `自动切换后端 → ${altTag}`;
+              task.routeReason = `后端故障切换(${fromBackend} → ${altBackend})`;
+              this.appendLog(
+                task,
+                "info",
+                `自动切换 Claude 后端: ${fromBackend} 失败 (${truncateText(errMsg, 120)})，改派 ${altTag}/${task.model}`,
+              );
+              this.scheduleSave(true);
+              this.pumpQueue();
+              return;
+            }
+          }
         }
       }
 
@@ -2032,6 +3388,7 @@ export class CodexOrchestrator {
       this.appendLog(task, "error", task.error);
     }
 
+    this.refreshCompletionNotifications();
     this.scheduleSave(true);
     this.notifyWaiters();
     this.pumpQueue();
@@ -2075,6 +3432,229 @@ export class CodexOrchestrator {
       );
     }
     return parts.join("\n\n");
+  }
+
+  private processAgyJsonLine(
+    task: CodexTask,
+    rawLine: string,
+    child: ChildProcess,
+  ): void {
+    const line = rawLine.trim();
+    if (!line.startsWith("{")) return;
+
+    let ev: Record<string, unknown>;
+    try {
+      ev = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    const eventName = String(ev.event || "");
+
+    if (typeof ev.conversation_id === "string" && ev.conversation_id) {
+      task.threadId = ev.conversation_id;
+    }
+
+    if (eventName === "init") {
+      const initObj = ev.init as Record<string, unknown> | undefined;
+      if (typeof initObj?.conversation_id === "string" && initObj.conversation_id) {
+        task.threadId = initObj.conversation_id;
+      }
+      task.progress = Math.max(task.progress, 10);
+      task.phase = "Antigravity Claude 会话已建立";
+      if (
+        task.steps.length > 0 &&
+        task.steps.every((s) => s.status === "pending")
+      ) {
+        task.steps[0].status = "active";
+      }
+      this.scheduleSave();
+      return;
+    }
+
+    if (eventName === "step_update") {
+      const su = ev.step_update as Record<string, unknown> | undefined;
+      if (!su) return;
+      if (typeof su.conversation_id === "string" && su.conversation_id) {
+        task.threadId = su.conversation_id;
+      }
+      const stepType = String(su.step_type || "");
+      const state = String(su.state || "");
+
+      if (stepType === "tool") {
+        const toolInfo = su.tool_info as Record<string, unknown> | undefined;
+        const toolName = String(su.tool_name || toolInfo?.name || "tool");
+        const params =
+          (toolInfo?.parameters as Record<string, unknown> | undefined) ?? {};
+        const filePath =
+          typeof params.Path === "string"
+            ? params.Path
+            : typeof params.TargetFile === "string"
+              ? params.TargetFile
+              : typeof params.file_path === "string"
+                ? params.file_path
+                : typeof params.path === "string"
+                  ? params.path
+                  : "";
+        const cmd =
+          typeof params.CommandLine === "string"
+            ? params.CommandLine
+            : typeof params.command === "string"
+              ? params.command
+              : "";
+
+        const isWriteTool = /write|edit|replace|sed_file|notebook_edit/i.test(
+          toolName,
+        );
+        if (isWriteTool && filePath && !task.changedFiles.includes(filePath)) {
+          task.changedFiles.push(filePath);
+        }
+
+        if (state === "ACTIVE") {
+          if (/run_command|bash|powershell/i.test(toolName)) {
+            task.phase = cmd
+              ? `命令: ${truncateText(cmd.replace(/\s+/g, " "), 50)}`
+              : `执行 ${toolName}...`;
+            this.appendLog(
+              task,
+              "command",
+              `$ ${truncateText(cmd || toolName, 200)}`,
+            );
+          } else if (isWriteTool) {
+            const base = filePath ? path.basename(filePath) : toolName;
+            task.phase = `修改文件: ${base}`;
+            this.appendLog(task, "file", `${toolName}: ${filePath || base}`);
+          } else {
+            task.phase = `调用工具: ${toolName}`;
+            this.appendLog(
+              task,
+              "info",
+              `工具 ${toolName}${filePath ? `: ${path.basename(filePath)}` : ""}`,
+            );
+          }
+          this.bumpProgress(task, "");
+        }
+        this.scheduleSave();
+        return;
+      }
+
+      if (
+        stepType === "agent_response" ||
+        typeof su.text_delta === "string" ||
+        typeof su.thought_delta === "string"
+      ) {
+        if (typeof su.thought_delta === "string" && su.thought_delta) {
+          task.phase = "Claude 深度推理中...";
+          this.bumpProgress(task, su.thought_delta);
+        }
+        if (typeof su.text_delta === "string" && su.text_delta) {
+          const prev = this.agyTextBuffers.get(task.id) ?? "";
+          const next = prev + su.text_delta;
+          this.agyTextBuffers.set(task.id, next);
+          task.finalMessage = next.trim();
+          task.phase = "Claude 整理输出中...";
+          this.bumpProgress(task, next);
+        }
+        if (state === "DONE") {
+          const buf = (this.agyTextBuffers.get(task.id) ?? "").trim();
+          if (buf) {
+            this.appendLog(
+              task,
+              "message",
+              truncateText(buf.replace(/\s+/g, " "), 240),
+            );
+          }
+          const u = su.usage as Record<string, unknown> | undefined;
+          if (u && typeof u === "object") {
+            const cached = Number(u.cache_read_tokens) || 0;
+            const inp = (Number(u.input_tokens) || 0) + cached;
+            const out = Number(u.output_tokens) || 0;
+            const reason = Number(u.thinking_tokens) || 0;
+            if (inp + out > 0) {
+              task.usage = {
+                inputTokens: Math.max(task.usage.inputTokens, inp),
+                cachedInputTokens: Math.max(
+                  task.usage.cachedInputTokens,
+                  cached,
+                ),
+                outputTokens: Math.max(task.usage.outputTokens, out),
+                reasoningTokens: Math.max(task.usage.reasoningTokens, reason),
+              };
+            }
+          }
+        }
+        this.scheduleSave();
+        return;
+      }
+      return;
+    }
+
+    if (eventName === "error") {
+      const errObj = ev.error as Record<string, unknown> | string | undefined;
+      const errMsg =
+        typeof errObj === "string"
+          ? errObj
+          : typeof errObj?.message === "string"
+            ? errObj.message
+            : typeof ev.message === "string"
+              ? ev.message
+              : JSON.stringify(ev);
+      if (errMsg) {
+        task.error = errMsg;
+        this.appendLog(task, "error", truncateText(errMsg, 400));
+        this.scheduleSave();
+      }
+      return;
+    }
+
+    if (eventName === "result") {
+      const res = ev.result as Record<string, unknown> | undefined;
+      if (!res) return;
+      if (typeof res.conversation_id === "string" && res.conversation_id) {
+        task.threadId = res.conversation_id;
+      }
+      const u = res.usage as Record<string, unknown> | undefined;
+      if (u && typeof u === "object") {
+        const cached = Number(u.cache_read_tokens) || 0;
+        const inp = (Number(u.input_tokens) || 0) + cached;
+        const out = Number(u.output_tokens) || 0;
+        const reason = Number(u.thinking_tokens) || 0;
+        if (inp + out > 0) {
+          task.usage = {
+            inputTokens: inp,
+            cachedInputTokens: cached,
+            outputTokens: out,
+            reasoningTokens: reason,
+          };
+        }
+      }
+
+      const status = String(res.status || "").toUpperCase();
+      if (status === "SUCCESS") {
+        if (typeof res.response === "string" && res.response.trim()) {
+          task.finalMessage = res.response.trim();
+        }
+        task.costUsd = 0;
+        task.progress = 100;
+        task.status = "completed";
+        task.phase = "已完成";
+        for (const s of task.steps) s.status = "done";
+        task.finishedAt = Date.now();
+        this.refreshCompletionNotifications();
+      } else {
+        const errText =
+          (typeof res.error === "string" && res.error) ||
+          (typeof res.message === "string" && res.message) ||
+          (typeof res.response === "string" && res.response.trim()) ||
+          `Antigravity Claude ended with ${status || "error"}`;
+        if (!task.error) task.error = errText;
+        task.status = "failed";
+        task.phase = "执行失败";
+      }
+      this.scheduleSave(true);
+      this.notifyWaiters();
+      this.armPostTerminalExitGrace(task, child);
+    }
   }
 
   private processClaudeJsonLine(
@@ -2278,12 +3858,20 @@ export class CodexOrchestrator {
         task.phase = "已完成";
         for (const s of task.steps) s.status = "done";
         task.finishedAt = Date.now();
+        this.refreshCompletionNotifications();
       }
       this.scheduleSave(true);
+      this.notifyWaiters();
+      this.armPostTerminalExitGrace(task, child);
     }
   }
 
-  private processCodexJsonLine(task: CodexTask, rawLine: string): void {
+  private processCodexJsonLine(
+    task: CodexTask,
+    rawLine: string,
+    child?: ChildProcess,
+    lastMsgFile?: string,
+  ): void {
     const line = rawLine.trim();
     if (!line.startsWith("{")) return;
 
@@ -2334,6 +3922,9 @@ export class CodexOrchestrator {
       for (const s of task.steps) s.status = "done";
       task.finishedAt = Date.now();
       this.scheduleSave(true);
+      this.refreshCompletionNotifications();
+      this.notifyWaiters();
+      this.armPostTerminalExitGrace(task, child, lastMsgFile);
       return;
     }
 
@@ -2349,6 +3940,8 @@ export class CodexOrchestrator {
       task.finishedAt = Date.now();
       this.appendLog(task, "error", truncateText(msg, 500));
       this.scheduleSave(true);
+      this.notifyWaiters();
+      this.armPostTerminalExitGrace(task, child, lastMsgFile);
       return;
     }
 
@@ -2488,6 +4081,11 @@ export class CodexOrchestrator {
     if (t) {
       clearTimeout(t);
       this.timers.delete(taskId);
+    }
+    const pt = this.postTerminalTimers.get(taskId);
+    if (pt) {
+      clearTimeout(pt);
+      this.postTerminalTimers.delete(taskId);
     }
   }
 }

@@ -19,7 +19,7 @@ execSync("npm run build", { cwd: repoRoot, stdio: "inherit" });
 
 fs.mkdirSync(targetDir, { recursive: true });
 
-for (const file of ["plugin.json", "mcp_config.json"]) {
+for (const file of ["plugin.json", "mcp_config.json", "hooks.json"]) {
   fs.copyFileSync(path.join(repoRoot, file), path.join(targetDir, file));
 }
 

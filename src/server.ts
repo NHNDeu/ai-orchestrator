@@ -12,6 +12,7 @@ import { UuRemoteManager } from "./uu/manager.js";
 import { registerUuTools } from "./uu/tools.js";
 
 const APP_URI = "ui://ai-orchestrator/dashboard.html";
+const INLINE_URI = "ui://ai-orchestrator/inline.html";
 
 function parseDataDirArg(argv: string[]): string {
   for (const arg of argv) {
@@ -23,45 +24,70 @@ function parseDataDirArg(argv: string[]): string {
   return path.resolve(__dirname, "..", "data");
 }
 
-function loadDashboardHtml(): string {
-  const overridePath = process.env.CODEX_ORCHESTRATOR_HTML;
+function loadHtmlBundle(overrideEnv: string, defaultFilename: string, missingLabel: string): string {
+  const overridePath = process.env[overrideEnv];
   const htmlPath = overridePath
     ? path.resolve(overridePath)
-    : path.join(__dirname, "dashboard.html");
+    : path.join(__dirname, defaultFilename);
   if (!fs.existsSync(htmlPath)) {
-    return `<!doctype html><html><body><p>Dashboard bundle missing at ${htmlPath}</p></body></html>`;
+    return `<!doctype html><html><body><p>${missingLabel} missing at ${htmlPath}</p></body></html>`;
   }
   return fs.readFileSync(htmlPath, "utf8");
 }
 
-function formatSummaryText(snapshot: DashboardSnapshot): string {
+function loadDashboardHtml(): string {
+  return loadHtmlBundle("CODEX_ORCHESTRATOR_HTML", "dashboard.html", "Dashboard bundle");
+}
+
+function loadInlineHtml(): string {
+  return loadHtmlBundle("CODEX_ORCHESTRATOR_INLINE_HTML", "inline.html", "Inline UI bundle");
+}
+
+function buildWatchCommand(dataDir: string, watchId: string, timeoutSec: number): string {
+  const waitScript = path.join(__dirname, "wait.cjs").replace(/\\/g, "/");
+  const normDataDir = path.resolve(dataDir).replace(/\\/g, "/");
+  return `node "${waitScript}" --data-dir "${normDataDir}" --watch "${watchId}" --timeout ${timeoutSec}`;
+}
+
+function formatDurationShort(startedAt?: number, finishedAt?: number): string {
+  if (!startedAt) return "-";
+  const sec = Math.max(0, Math.round(((finishedAt ?? Date.now()) - startedAt) / 1000));
+  if (sec < 60) return `${sec}s`;
+  return `${Math.floor(sec / 60)}m${sec % 60}s`;
+}
+
+function formatEnvSummaryText(snapshot: DashboardSnapshot): string {
   const { summary, environment, settings } = snapshot;
   const q = environment.quota;
   const c = environment.claude;
   const stratLabels: Record<string, string> = {
-    "cost-smart": "省钱优先(GPT Plus优先，耗尽切Claude)",
-    "quality-first": "质量优先(深度编码Claude，并发/Review用GPT)",
+    "cost-smart": "省钱优先",
+    "quality-first": "质量优先",
     "codex-only": "仅 GPT",
     "claude-only": "仅 Claude",
   };
+  const gptLine = `GPT: ${environment.loggedIn ? "已登录" : environment.loginMessage} · ${q.summary} (可调度:${q.canAutoUse ? "是" : "否"})`;
+  const claudeTag =
+    c.activeBackend === "agy"
+      ? "AGY"
+      : c.activeBackend === "claude-cli"
+        ? "API"
+        : "未就绪";
+  const claudeLine = `Claude (${claudeTag}): ${c.canAutoUse ? "可用" : "受限"} · ${c.summary}`;
+  const ctrlLine = `策略: ${stratLabels[settings.routingStrategy] || settings.routingStrategy} · Claude后端:${settings.claudeBackend} · 自动编排:${settings.autoOrchestrate ? "开" : "关"} · 自动通知:${settings.autoNotify ? "开" : "关"} · 并发:${settings.maxConcurrency} | 活跃:${summary.running} 排队:${summary.queued} 完成:${summary.completed} 失败:${summary.failed}`;
+  return [gptLine, claudeLine, ctrlLine].join("\n");
+}
 
-  const lines = [
-    `AI Orchestrator [GPT: ${environment.codexVersion || "不可用"} (${environment.loggedIn ? "Plus已登录" : environment.loginMessage}) | Claude: ${c.claudeVersion || "不可用"} (${c.summary})]`,
-    `GPT额度: ${q.summary} | 健康度: ${q.health} | 可自动调度: ${q.canAutoUse ? "是" : "否"}`,
-    `Claude API: ${c.canAutoUse ? "可用" : "受限"} | 今日花费: $${c.dailyCostUsd.toFixed(4)} / ${c.dailyBudgetUsd > 0 ? `$${c.dailyBudgetUsd.toFixed(2)}` : "无上限"} | 单任务上限: ${c.maxTaskBudgetUsd > 0 ? `$${c.maxTaskBudgetUsd.toFixed(2)}` : "无限制"}`,
-    `路由策略: ${stratLabels[settings.routingStrategy] || settings.routingStrategy} | 自动编排: ${settings.autoOrchestrate ? "开" : "关"} | 跨引擎容灾: ${settings.autoFallback ? "开" : "关"} | 并发上限: ${settings.maxConcurrency}`,
-    `任务统计: 总计 ${summary.total} · 运行中 ${summary.running} · 排队 ${summary.queued} · 完成 ${summary.completed} · 失败 ${summary.failed} · 总进度 ${summary.overallProgress}%${summary.totalCostUsd > 0 ? ` · Claude累计 $${summary.totalCostUsd.toFixed(4)}` : ""}`,
-  ];
-  if (snapshot.tasks.length > 0) {
-    lines.push("", "最近任务:");
-    for (const t of snapshot.tasks.slice(0, 12)) {
-      const duration = t.startedAt
-        ? `${Math.round(((t.finishedAt ?? Date.now()) - t.startedAt) / 1000)}s`
-        : "-";
-      const costPart =
-        typeof t.costUsd === "number" ? ` · $${t.costUsd.toFixed(4)}` : "";
+function formatDashboardSummaryText(snapshot: DashboardSnapshot): string {
+  const lines = [formatEnvSummaryText(snapshot)];
+  const active = snapshot.tasks.filter(
+    (t) => t.status === "running" || t.status === "queued",
+  );
+  if (active.length > 0) {
+    lines.push("", `活跃任务 (${active.length}):`);
+    for (const t of active.slice(0, 8)) {
       lines.push(
-        `- [${t.id}] [${t.engine.toUpperCase()}] ${t.name} (${t.role}) | ${t.status} ${t.progress}% | ${t.phase} | ${t.model}/${t.effort}${costPart}${t.routeReason ? ` (${t.routeReason})` : ""} | ${duration}`,
+        `- [${t.id}] [${t.engine.toUpperCase()}] ${t.name} | ${t.status} ${t.progress}% | ${t.phase} | ${formatDurationShort(t.startedAt, t.finishedAt)}`,
       );
     }
   }
@@ -75,28 +101,37 @@ function formatTasksStatusText(
   if (tasks.length === 0) {
     return "没有匹配的子代理任务。";
   }
-  const lines: string[] = [];
+  const activeCount = tasks.filter(
+    (t) => t.status === "running" || t.status === "queued",
+  ).length;
+  const completedCount = tasks.filter((t) => t.status === "completed").length;
+  const failedCount = tasks.filter((t) => t.status === "failed").length;
+  const lines: string[] = [
+    `任务状态: 共 ${tasks.length} 项 · 完成 ${completedCount} · 运行/排队 ${activeCount}${failedCount > 0 ? ` · 失败 ${failedCount}` : ""}`,
+    "",
+  ];
   for (const t of tasks) {
-    const duration = t.startedAt
-      ? `${Math.round(((t.finishedAt ?? Date.now()) - t.startedAt) / 1000)}s`
-      : "-";
+    const duration = formatDurationShort(t.startedAt, t.finishedAt);
+    const costPart =
+      typeof t.costUsd === "number" && t.costUsd > 0
+        ? ` | $${t.costUsd.toFixed(4)}`
+        : "";
+    const engLabel =
+      t.engine === "claude"
+        ? t.claudeBackend === "agy"
+          ? "CLAUDE·AGY"
+          : t.claudeBackend === "claude-cli"
+            ? "CLAUDE·API"
+            : "CLAUDE"
+        : "CODEX";
     lines.push(
-      `### [${t.id}] [${t.engine.toUpperCase()}] ${t.name} (${t.role}) — ${t.status.toUpperCase()} (${t.progress}%)`,
+      `### [${t.id}] [${engLabel}] ${t.name} — ${t.status.toUpperCase()} (${t.progress}%)`,
     );
     lines.push(
-      `- 阶段: ${t.phase} | 模型: ${t.model} (${t.effort}) | 沙盒: ${t.mode}${t.worktree ? " + worktree" : ""} | 用时: ${duration}${typeof t.costUsd === "number" ? ` | 费用: $${t.costUsd.toFixed(4)}` : ""}`,
+      `- 模型: ${t.model}/${t.effort} | 模式: ${t.mode}${t.worktree ? "+worktree" : ""} | 用时: ${duration}${costPart} | 阶段: ${t.phase}`,
     );
-    if (t.threadId) {
-      lines.push(`- Session/Thread ID: \`${t.threadId}\``);
-    }
-    if (t.usage.inputTokens > 0 || t.usage.outputTokens > 0) {
-      const cachePct =
-        t.usage.inputTokens > 0
-          ? Math.round((t.usage.cachedInputTokens / t.usage.inputTokens) * 100)
-          : 0;
-      lines.push(
-        `- Tokens: in=${t.usage.inputTokens} (cache ${cachePct}%), out=${t.usage.outputTokens}, reasoning=${t.usage.reasoningTokens}`,
-      );
+    if (t.worktreePath) {
+      lines.push(`- Worktree 路径: ${t.worktreePath}`);
     }
     if (t.changedFiles.length > 0) {
       lines.push(`- 变更文件: ${t.changedFiles.join(", ")}`);
@@ -104,7 +139,7 @@ function formatTasksStatusText(
     if (includeOutputs && t.finalMessage) {
       const preview =
         t.finalMessage.length > 4000
-          ? `${t.finalMessage.slice(0, 4000)}\n... (已截断，完整内容见控制台)`
+          ? `${t.finalMessage.slice(0, 4000)}\n... (已截断，完整内容见看板)`
           : t.finalMessage;
       lines.push(`- 输出:\n${preview}`);
     }
@@ -155,6 +190,31 @@ async function main(): Promise<void> {
     }),
   );
 
+  server.registerResource(
+    "ai-orchestrator-inline",
+    INLINE_URI,
+    {
+      title: "AI Orchestrator Inline Card",
+      description:
+        "Compact inline progress and approval card for chat conversations",
+      mimeType: "text/html;profile=mcp-app",
+      _meta: {
+        ui: {
+          prefersBorder: false,
+        },
+      },
+    },
+    async () => ({
+      contents: [
+        {
+          uri: INLINE_URI,
+          mimeType: "text/html;profile=mcp-app",
+          text: loadInlineHtml(),
+        },
+      ],
+    }),
+  );
+
   // ---------------------------------------------------------------------------
   // Model-facing tools (6 tools, all short names <= 64 chars with prefix)
   // ---------------------------------------------------------------------------
@@ -164,7 +224,7 @@ async function main(): Promise<void> {
     {
       title: "AI Orchestrator",
       description:
-        "Open or refresh the unified GPT/Codex + Claude Code live progress-bar dashboard in the side pane. Call this whenever starting or monitoring parallel subagents.",
+        "Open or refresh the unified GPT/Codex + Claude (Antigravity CLI / Static API) live progress-bar dashboard in the side pane. Call this whenever starting or monitoring parallel subagents.",
       inputSchema: {
         filterBatchId: z
           .string()
@@ -184,7 +244,7 @@ async function main(): Promise<void> {
     async () => {
       const snapshot = await orchestrator.getSnapshot({ includeLogs: true });
       return {
-        content: [{ type: "text", text: formatSummaryText(snapshot) }],
+        content: [{ type: "text", text: formatDashboardSummaryText(snapshot) }],
         structuredContent: withUu(snapshot),
       };
     },
@@ -195,7 +255,7 @@ async function main(): Promise<void> {
     {
       title: "Dispatch GPT / Claude Subagents",
       description:
-        "Launch one or more parallel GPT/Codex or Claude Code subagents in the background. When engine/effort are omitted or 'auto', routes by cost-smart / quality-first strategy, live Plus quota, and USD budgets.",
+        "Launch one or more parallel GPT/Codex or Claude (Antigravity CLI / Claude Code API) subagents in the background. When engine/effort are omitted or 'auto', routes by cost-smart / quality-first strategy, live Plus/Antigravity quota, and USD budgets.",
       inputSchema: {
         batchTitle: z
           .string()
@@ -211,6 +271,12 @@ async function main(): Promise<void> {
           .describe(
             "Check live quota/budget before dispatching (default: true). If both engines are exhausted, returns skippedDueToQuota=true.",
           ),
+        notify: z
+          .boolean()
+          .optional()
+          .describe(
+            "Auto-notify the conversation when all tasks in this batch finish (default: true)",
+          ),
         tasks: z
           .array(
             z.object({
@@ -220,7 +286,7 @@ async function main(): Promise<void> {
                 .enum(["auto", "codex", "claude"])
                 .optional()
                 .describe(
-                  "Target engine: 'auto' (default), 'codex' (ChatGPT Plus), or 'claude' (Claude Code Static API)",
+                  "Target engine: 'auto' (default), 'codex' (ChatGPT Plus), or 'claude' (Antigravity built-in Claude via agy, or Claude Code API)",
                 ),
               role: z
                 .string()
@@ -274,7 +340,7 @@ async function main(): Promise<void> {
           .describe("List of subagent tasks to enqueue"),
       },
       _meta: {
-        ui: { resourceUri: APP_URI },
+        ui: { resourceUri: INLINE_URI },
       },
     },
     async (args) => {
@@ -282,41 +348,61 @@ async function main(): Promise<void> {
         batchTitle: args.batchTitle,
         defaultCwd: args.cwd,
         respectQuota: args.respectQuota,
+        notify: args.notify,
       });
-      const snapshot = await orchestrator.getSnapshot({ includeLogs: true });
+      const snapshot = await orchestrator.getSnapshot({ includeLogs: false });
       if (res.skippedDueToQuota) {
         return {
           content: [
             {
               type: "text",
-              text: `当前双引擎均不可自动调度（GPT: ${res.quota.summary} | Claude: ${res.claude.summary}），已自动跳过派发。请由 Antigravity 原生直接完成此任务。`,
+              text: `双引擎额度暂不可用（GPT: ${res.quota.summary} | Claude: ${res.claude.summary}），已跳过派发，请由原生直接处理。`,
             },
           ],
           structuredContent: {
-            ...snapshot,
             skippedDueToQuota: true,
             dispatchedBatchId: "",
             dispatchedTaskIds: [],
+            summary: snapshot.summary,
+            settings: snapshot.settings,
+            serverTime: snapshot.serverTime,
           } as unknown as Record<string, unknown>,
         };
       }
-      const { batchId, tasks } = res;
+      const { batchId, watchId, tasks } = res;
+      const watchTimeoutSec = Math.min(
+        3600,
+        Math.max(600, ...tasks.map((t) => t.timeoutSec)) + 60,
+      );
+      const watchCommand =
+        args.notify !== false && watchId
+          ? buildWatchCommand(dataDir, watchId, watchTimeoutSec)
+          : "";
       const lines = [
         `已派发 ${tasks.length} 个子代理 (batchId: ${batchId})：`,
         ...tasks.map(
           (t) =>
-            `- [${t.id}] [${t.engine.toUpperCase()}] ${t.name} (${t.role}) · ${t.model}/${t.effort} [${t.routeReason || "默认"}] · ${t.mode}${t.worktree ? " + worktree" : ""}`,
+            `- [${t.id}] [${t.engine.toUpperCase()}] ${t.name} (${t.model}/${t.effort}, ${t.mode})`,
         ),
-        "",
-        "提示：可使用 `workers_status` (设置 waitSec=25) 等待并获取执行结果，或查看右侧实时进度面板。",
+        watchCommand
+          ? `请立即用 run_command（WaitMsBeforeAsync: 500）后台运行以下监听命令以实现原生完成唤醒：\n${watchCommand}`
+          : "完成后将自动通知对话（或调用 `workers_status` 等待获取结果）。",
       ];
       return {
         content: [{ type: "text", text: lines.join("\n") }],
         structuredContent: {
-          ...snapshot,
+          tasks,
+          batchTitle: args.batchTitle,
           skippedDueToQuota: false,
           dispatchedBatchId: batchId,
           dispatchedTaskIds: tasks.map((t) => t.id),
+          watchId,
+          watchCommand,
+          summary: snapshot.summary,
+          settings: snapshot.settings,
+          pendingNotifications: snapshot.pendingNotifications,
+          deliveredNotificationIds: snapshot.deliveredNotificationIds,
+          serverTime: snapshot.serverTime,
         } as unknown as Record<string, unknown>,
       };
     },
@@ -327,7 +413,7 @@ async function main(): Promise<void> {
     {
       title: "Get Workers Status",
       description:
-        "Poll status, progress bars, changed files, token/USD usage, and final outputs of GPT/Claude subagents. Set waitSec (20-40) to wait efficiently until tasks finish.",
+        "Poll status, progress bars, changed files, token/USD usage, and final outputs of GPT/Claude subagents. Set waitSec (20-60) to wait efficiently until tasks finish.",
       inputSchema: {
         taskIds: z
           .array(z.string())
@@ -337,10 +423,10 @@ async function main(): Promise<void> {
         waitSec: z
           .number()
           .min(0)
-          .max(45)
+          .max(60)
           .optional()
           .describe(
-            "Wait up to N seconds (max 45) for watched tasks to complete before returning",
+            "Wait up to N seconds (max 60) for watched tasks to complete before returning",
           ),
         includeOutputs: z
           .boolean()
@@ -354,6 +440,13 @@ async function main(): Promise<void> {
         args.waitSec ?? 0,
       );
       const snapshot = await orchestrator.getSnapshot({ includeLogs: false });
+      const activeCount = watched.filter(
+        (t) => t.status === "running" || t.status === "queued",
+      ).length;
+      const completedCount = watched.filter(
+        (t) => t.status === "completed",
+      ).length;
+      const failedCount = watched.filter((t) => t.status === "failed").length;
       return {
         content: [
           {
@@ -363,6 +456,10 @@ async function main(): Promise<void> {
         ],
         structuredContent: {
           summary: snapshot.summary,
+          allDone: activeCount === 0,
+          activeCount,
+          completedCount,
+          failedCount,
           watchedTasks: watched.map((t) => ({
             ...t,
             logs: t.logs.slice(-15),
@@ -386,27 +483,47 @@ async function main(): Promise<void> {
           .optional()
           .describe("Updated milestone labels for this follow-up turn"),
         timeoutSec: z.number().optional().describe("Timeout in seconds"),
+        notify: z
+          .boolean()
+          .optional()
+          .describe("Auto-notify conversation when finished (default: true)"),
       },
       _meta: {
-        ui: { visibility: ["model", "app"] },
+        ui: { resourceUri: INLINE_URI, visibility: ["model", "app"] },
       },
     },
     async (args) => {
-      const task = await orchestrator.resumeTask(args.taskId, args.prompt, {
+      const { task, watchId } = await orchestrator.resumeTask(args.taskId, args.prompt, {
         steps: args.steps,
         timeoutSec: args.timeoutSec,
+        notify: args.notify,
       });
-      const snapshot = await orchestrator.getSnapshot({ includeLogs: true });
+      const snapshot = await orchestrator.getSnapshot({ includeLogs: false });
+      const watchTimeoutSec = Math.min(3600, Math.max(600, task.timeoutSec) + 60);
+      const watchCommand =
+        args.notify !== false && watchId
+          ? buildWatchCommand(dataDir, watchId, watchTimeoutSec)
+          : "";
       return {
         content: [
           {
             type: "text",
-            text: `已恢复子代理 [${task.id}] [${task.engine.toUpperCase()}] ${task.name} (session: ${task.threadId})，当前状态: ${task.status}`,
+            text: watchCommand
+              ? `已恢复子代理 [${task.id}] [${task.engine.toUpperCase()}] ${task.name}，状态: ${task.status}\n请立即用 run_command（WaitMsBeforeAsync: 500）后台运行以下监听命令以实现原生完成唤醒：\n${watchCommand}`
+              : `已恢复子代理 [${task.id}] [${task.engine.toUpperCase()}] ${task.name}，状态: ${task.status}（完成后将自动通知对话）`,
           },
         ],
         structuredContent: {
-          ...snapshot,
+          viewType: "resume",
           task,
+          tasks: [task],
+          watchId,
+          watchCommand,
+          summary: snapshot.summary,
+          settings: snapshot.settings,
+          pendingNotifications: snapshot.pendingNotifications,
+          deliveredNotificationIds: snapshot.deliveredNotificationIds,
+          serverTime: snapshot.serverTime,
         } as unknown as Record<string, unknown>,
       };
     },
@@ -460,7 +577,7 @@ async function main(): Promise<void> {
     {
       title: "Check Codex & Claude Environment",
       description:
-        "Inspect local Codex CLI (ChatGPT Plus quota) and Claude Code (Static API status & daily USD spend), available models, and routing settings.",
+        "Inspect local Codex CLI (ChatGPT Plus quota) and Claude backends (Antigravity CLI agy 5h/7d quota + Claude Code API status & daily USD spend), available models, and routing settings.",
       inputSchema: {
         refresh: z
           .boolean()
@@ -472,7 +589,7 @@ async function main(): Promise<void> {
       await orchestrator.getEnvironment(Boolean(args.refresh));
       const snapshot = await orchestrator.getSnapshot({ includeLogs: false });
       return {
-        content: [{ type: "text", text: formatSummaryText(snapshot) }],
+        content: [{ type: "text", text: formatEnvSummaryText(snapshot) }],
         structuredContent: {
           environment: snapshot.environment,
           settings: snapshot.settings,
@@ -577,7 +694,7 @@ async function main(): Promise<void> {
             role: "Manual Worker",
           },
         ],
-        { respectQuota: false },
+        { respectQuota: false, notify: false },
       );
       const snapshot = await orchestrator.getSnapshot({ includeLogs: true });
       return {
@@ -598,9 +715,11 @@ async function main(): Promise<void> {
         defaultEffort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
         autoRetryOnRateLimit: z.boolean().optional(),
         autoOrchestrate: z.boolean().optional(),
+        autoNotify: z.boolean().optional(),
         routingStrategy: z
           .enum(["cost-smart", "quality-first", "codex-only", "claude-only"])
           .optional(),
+        claudeBackend: z.enum(["auto", "agy", "claude-cli"]).optional(),
         claudeDailyBudgetUsd: z.number().min(0).max(1000).optional(),
         claudeMaxTaskBudgetUsd: z.number().min(0).max(200).optional(),
         autoFallback: z.boolean().optional(),
@@ -635,7 +754,73 @@ async function main(): Promise<void> {
     },
   );
 
-  registerUuTools(server, uuManager, APP_URI);
+  server.registerTool(
+    "app_notify",
+    {
+      title: "App: Claim or Ack Completion Notification",
+      description:
+        "Atomically claim, acknowledge, or release completion notifications for conversation wakeups.",
+      inputSchema: {
+        op: z.enum(["claim", "ack", "nack", "ack_task"]),
+        id: z.string(),
+        error: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      if (args.op === "claim") {
+        const res = orchestrator.claimNotification(args.id);
+        return {
+          content: [{ type: "text", text: res.claimed ? "claimed" : "skipped" }],
+          structuredContent: {
+            ok: res.claimed,
+            claimed: res.claimed,
+            id: res.id,
+            text: res.text,
+            reason: res.reason,
+            pendingNotifications: orchestrator.getPendingNotifications(),
+            deliveredNotificationIds: orchestrator.getDeliveredNotificationIds(),
+          } as unknown as Record<string, unknown>,
+        };
+      }
+      if (args.op === "ack") {
+        const ok = orchestrator.ackNotification(args.id, "ui");
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok,
+            id: args.id,
+            pendingNotifications: orchestrator.getPendingNotifications(),
+            deliveredNotificationIds: orchestrator.getDeliveredNotificationIds(),
+          } as unknown as Record<string, unknown>,
+        };
+      }
+      if (args.op === "nack") {
+        const ok = orchestrator.nackNotification(args.id, args.error);
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok,
+            id: args.id,
+            pendingNotifications: orchestrator.getPendingNotifications(),
+            deliveredNotificationIds: orchestrator.getDeliveredNotificationIds(),
+          } as unknown as Record<string, unknown>,
+        };
+      }
+      const count = orchestrator.ackNotificationsForTask(args.id);
+      return {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: {
+          ok: count > 0,
+          id: args.id,
+          pendingNotifications: orchestrator.getPendingNotifications(),
+          deliveredNotificationIds: orchestrator.getDeliveredNotificationIds(),
+        } as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerUuTools(server, uuManager, INLINE_URI);
 
   let cleanedUp = false;
   const cleanup = () => {

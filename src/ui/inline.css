@@ -1,0 +1,476 @@
+:root {
+  --il-bg: var(--color-background-secondary, #f5f5f3);
+  --il-card: var(--color-background-primary, #ffffff);
+  --il-surface: var(--color-background-tertiary, rgba(15, 23, 42, 0.045));
+  --il-hover: rgba(15, 23, 42, 0.055);
+  --il-fg: var(--color-text-primary, #1f1f1d);
+  --il-muted: var(--color-text-secondary, #6b6a65);
+  --il-border: var(--color-border-primary, rgba(15, 23, 42, 0.1));
+  --il-border-subtle: rgba(15, 23, 42, 0.07);
+  --il-accent: var(--color-text-info, #2f75ed);
+  --il-green: var(--color-text-success, #0d9448);
+  --il-green-bg: rgba(13, 148, 72, 0.1);
+  --il-amber: var(--color-text-warning, #b46900);
+  --il-amber-bg: rgba(180, 105, 0, 0.1);
+  --il-red: var(--color-text-danger, #dc383d);
+  --il-red-bg: rgba(220, 56, 61, 0.1);
+  --il-gpt: #10a37f;
+  --il-gpt-bg: rgba(16, 163, 127, 0.11);
+  --il-claude: #c8724e;
+  --il-claude-bg: rgba(200, 114, 78, 0.12);
+  --il-font: var(
+    --font-sans,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    Roboto,
+    "PingFang SC",
+    "Microsoft YaHei",
+    sans-serif
+  );
+  --il-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+[data-theme="dark"] {
+  --il-bg: var(--color-background-secondary, #1a1a1c);
+  --il-card: var(--color-background-primary, #212124);
+  --il-surface: var(--color-background-tertiary, rgba(255, 255, 255, 0.055));
+  --il-hover: rgba(255, 255, 255, 0.065);
+  --il-fg: var(--color-text-primary, #efefef);
+  --il-muted: var(--color-text-secondary, #9a9aa0);
+  --il-border: var(--color-border-primary, rgba(255, 255, 255, 0.11));
+  --il-border-subtle: rgba(255, 255, 255, 0.07);
+  --il-accent: var(--color-text-info, #4c8ff7);
+  --il-green: var(--color-text-success, #38c775);
+  --il-green-bg: rgba(56, 199, 117, 0.13);
+  --il-amber: var(--color-text-warning, #f0a830);
+  --il-amber-bg: rgba(240, 168, 48, 0.13);
+  --il-red: var(--color-text-danger, #f55651);
+  --il-red-bg: rgba(245, 86, 81, 0.13);
+  --il-gpt: #34d399;
+  --il-gpt-bg: rgba(52, 211, 153, 0.13);
+  --il-claude: #df8b68;
+  --il-claude-bg: rgba(223, 139, 104, 0.14);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--il-fg);
+  font-family: var(--il-font);
+  font-size: 12px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font-family: inherit;
+  font-size: 11px;
+  color: inherit;
+  user-select: none;
+}
+
+.il-card {
+  background: var(--il-card);
+  border: 1px solid var(--il-border);
+  border-radius: 10px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.il-head {
+  padding: 8px 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.il-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.il-title {
+  font-weight: 600;
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.il-head-right {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.il-stat {
+  font-size: 11px;
+  color: var(--il-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.il-batch-bar {
+  width: 100%;
+  height: 2px;
+  background: var(--il-surface);
+  overflow: hidden;
+}
+
+.il-batch-fill {
+  height: 100%;
+  background: var(--il-accent);
+  transition: width 0.35s ease;
+  position: relative;
+}
+
+.il-batch-fill.running::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.38) 50%,
+    transparent 100%
+  );
+  animation: il-shimmer 1.3s infinite;
+}
+
+.il-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  background: var(--il-surface);
+  color: var(--il-muted);
+}
+
+.il-badge.ok {
+  color: var(--il-green);
+  background: var(--il-green-bg);
+}
+
+.il-badge.warn {
+  color: var(--il-amber);
+  background: var(--il-amber-bg);
+}
+
+.il-badge.err {
+  color: var(--il-red);
+  background: var(--il-red-bg);
+}
+
+.il-engine {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.il-engine.codex {
+  background: var(--il-gpt-bg);
+  color: var(--il-gpt);
+}
+
+.il-engine.claude {
+  background: var(--il-claude-bg);
+  color: var(--il-claude);
+}
+
+.il-btn {
+  appearance: none;
+  border: 1px solid var(--il-border);
+  background: var(--il-surface);
+  color: var(--il-fg);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.il-btn:hover {
+  border-color: var(--il-accent);
+  background: var(--il-hover);
+}
+
+.il-btn.primary {
+  background: var(--il-accent);
+  color: #fff;
+  border-color: var(--il-accent);
+  font-weight: 600;
+}
+
+.il-btn.danger {
+  color: var(--il-red);
+  background: var(--il-red-bg);
+  border-color: rgba(220, 56, 61, 0.35);
+}
+
+.il-btn.link {
+  border: none;
+  background: transparent;
+  color: var(--il-muted);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.il-btn.link:hover {
+  color: var(--il-fg);
+  background: var(--il-hover);
+}
+
+.il-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--il-muted);
+}
+
+.il-dot.running {
+  background: var(--il-accent);
+  box-shadow: 0 0 0 0 rgba(58, 131, 247, 0.55);
+  animation: il-pulse 1.5s infinite;
+}
+
+.il-dot.completed {
+  background: var(--il-green);
+}
+
+.il-dot.failed {
+  background: var(--il-red);
+}
+
+@keyframes il-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(58, 131, 247, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 5px rgba(58, 131, 247, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(58, 131, 247, 0);
+  }
+}
+
+.il-tasks {
+  display: flex;
+  flex-direction: column;
+}
+
+.il-task {
+  border-top: 1px solid var(--il-border-subtle);
+  padding: 8px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.il-task-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.il-task-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.il-task-name {
+  font-weight: 600;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.il-task-model {
+  font-size: 10.5px;
+  color: var(--il-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.il-task-right {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--il-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.il-bar {
+  width: 100%;
+  height: 2.5px;
+  border-radius: 999px;
+  background: var(--il-surface);
+  overflow: hidden;
+}
+
+.il-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--il-accent);
+  transition: width 0.35s ease;
+  position: relative;
+}
+
+.il-bar-fill.running::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.35) 50%,
+    transparent 100%
+  );
+  animation: il-shimmer 1.3s infinite;
+}
+
+.il-bar-fill.completed {
+  background: var(--il-green);
+}
+
+.il-bar-fill.failed {
+  background: var(--il-red);
+}
+
+.il-bar-fill.cancelled,
+.il-bar-fill.queued {
+  background: var(--il-muted);
+}
+
+@keyframes il-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.il-task-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--il-muted);
+}
+
+.il-phase {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+
+.il-phase.err {
+  color: var(--il-red);
+}
+
+.il-details {
+  border-top: 1px dashed var(--il-border-subtle);
+  padding-top: 6px;
+  margin-top: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.il-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.il-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--il-border);
+  background: var(--il-surface);
+  color: var(--il-fg);
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-family: var(--il-mono);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.il-chip:hover {
+  border-color: var(--il-accent);
+  color: var(--il-accent);
+}
+
+.il-preview {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: var(--il-bg);
+  border: 1px solid var(--il-border-subtle);
+  font-family: var(--il-mono);
+  font-size: 10.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 120px;
+  overflow-y: auto;
+  color: var(--il-fg);
+}
+
+.il-banner {
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(180, 105, 0, 0.35);
+  background: var(--il-amber-bg);
+  color: var(--il-amber);
+  font-size: 12px;
+}
+
+.il-uu-body {
+  padding: 0 11px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.il-uu-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}

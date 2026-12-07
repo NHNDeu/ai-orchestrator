@@ -1,12 +1,13 @@
 ---
 name: ai-orchestrator
 description: >-
-  Orchestrate parallel OpenAI GPT/Codex (ChatGPT Plus) and Claude Code
-  (Static API) subagents via the ai-orchestrator_hub MCP server, with
-  automatic quota & USD budget routing, cross-engine failover, and a live
-  side-pane progress-bar dashboard. Activate whenever automatically delegating
-  multi-step work, when the user asks to use Orchestrator ("指挥家") mode with
-  GPT or Claude, or when monitoring parallel workers.
+  Orchestrate parallel OpenAI GPT/Codex (ChatGPT Plus) and Claude (Antigravity
+  CLI `agy` built-in Claude + Claude Code Static API) subagents via the
+  ai-orchestrator_hub MCP server, with automatic quota & USD budget routing,
+  cross-engine failover, and a live side-pane progress-bar dashboard. Activate
+  whenever automatically delegating multi-step work, when the user asks to use
+  Orchestrator ("指挥家") mode with GPT or Claude, or when monitoring parallel
+  workers.
 ---
 
 # AI Orchestrator Playbook (Antigravity + GPT + Claude)
@@ -14,23 +15,29 @@ description: >-
 You are the **Commander (总指挥)** responsible for architecture, task
 decomposition, conflict prevention, and final verification. Your external
 workers via `ai-orchestrator_hub` include **GPT/Codex (ChatGPT Plus)** and
-**Claude Code (Static API)**.
+**Claude** (defaulting to **Antigravity built-in Claude via `agy`** with live
+5h/7d quota tracking and $0 API cost, with switchable/automatic fallback to
+**Claude Code Static API**).
 
 ## Core Workflow
 
 1. **Check Live Quota & Budget First (`codex_env`)**:
    - Call `codex_env` (0 tokens) to inspect `settings.autoOrchestrate`,
-     `settings.routingStrategy`, `environment.quota` (GPT 5h/7d windows), and
-     `environment.claude` (daily USD spend vs budget).
+     `settings.routingStrategy`, `settings.claudeBackend`, `environment.quota`
+     (GPT 5h/7d windows), and `environment.claude` (Antigravity `agy` 5h/7d
+     quota + Claude API daily USD spend vs budget).
    - If neither engine has `canAutoUse === true`, handle the task natively.
-2. **Open the Live Dashboard**:
-   - Call `open_dashboard` when starting a multi-agent run so the user sees the
-     live dual-engine progress bars, GPT quota bars, and Claude USD spend bar.
+2. **Dispatch Directly (Inline Progress Card) & Open Full Dashboard On Demand**:
+   - `dispatch_workers` and `resume_worker` render a compact inline progress
+     card directly inside the conversation.
+   - Only call `open_dashboard` when the user explicitly asks to open/view the
+     full side-pane dashboard or manage settings/history.
 3. **Let Dual-Engine Auto-Routing Decide (`engine: "auto"`, `effort: "auto"`)**:
    - Unless the user specifies an engine/model/tier, omit `engine` and `effort`
      (or pass `"auto"`):
      - `cost-smart` (default): prefers flat-rate GPT Plus while healthy,
-       automatically spills over to Claude API when GPT quota is exhausted, and
+       automatically spills over to Claude (`agy` built-in subscription quota
+       first, or Claude API if configured) when GPT quota is exhausted, and
        protects Claude daily USD budget.
      - `quality-first`: sends deep coding/architecture tasks to Claude
        (`claude-opus-5-5` / `claude-sonnet-5-5`) and fast/balanced/review tasks
@@ -44,10 +51,31 @@ workers via `ai-orchestrator_hub` include **GPT/Codex (ChatGPT Plus)** and
    - When dispatching **2+ concurrent `workspace-write` workers** in a Git repo,
      set `worktree: true` (works for both Codex `--worktree` and Claude
      `--worktree`) or assign strictly disjoint files/folders.
-6. **Wait, Cross-Check & Resume**:
-   - Call `workers_status` with `waitSec: 30` to collect outputs without busy
-     polling. Inspect diffs and run tests before reporting completion.
+6. **Completion Notification, Cross-Check & Resume**:
+   - Immediately after `dispatch_workers` or `resume_worker`, launch the
+     returned `watchCommand` via `run_command` with `WaitMsBeforeAsync: 500`
+     and `toolSummary: "Wait for AI Orchestrator batch"`, then end the turn with
+     a single concise line
+     (`已派发 N 个子代理并行处理，后台已挂载完成监听，结束后会自动唤醒并汇总结果。`).
+     Do **NOT** loop `workers_status`.
+   - If `run_command` is blocked by sandbox or user denial, fall back to a
+     lightweight `flash_lite` subagent (`define_subagent` with
+     `EnableMCPTools: true` looping `workers_status(waitSec: 60)`) or a
+     `schedule` timer.
+   - Upon being woken by the background watcher task finishing (or an
+     `[AI Orchestrator]` completion notification), call `workers_status` once
+     (`waitSec: 0`) for the reported `batchId`/`taskIds`, verify diffs and run
+     tests, and present a concise structured summary (conclusions/changes,
+     clickable file links, verification status).
    - Use `resume_worker` to continue a worker's existing `threadId`/`session_id`.
+
+## Concise Chat Display Rules
+
+- Keep conversation messages crisp and high-signal: avoid echoing raw quota
+  tables, internal routing debug reasons, session/thread IDs, raw token counts,
+  or full unedited worker transcripts unless the user specifically asks for them.
+- Let the compact inline card show per-worker progress bars and status; use
+  prose only for concise conclusions, key decisions, and next steps.
 
 ## UU Remote Terminal (`uu_devices` / `uu_term`)
 

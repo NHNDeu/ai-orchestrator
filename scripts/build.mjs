@@ -10,7 +10,7 @@ const distDir = path.join(rootDir, "dist");
 
 fs.mkdirSync(distDir, { recursive: true });
 
-// 1. Bundle MCP server into CommonJS
+// 1. Bundle MCP server, watcher CLI, and lifecycle hook into CommonJS
 await esbuild.build({
   entryPoints: [path.join(rootDir, "src", "server.ts")],
   bundle: true,
@@ -18,6 +18,28 @@ await esbuild.build({
   target: "node18",
   format: "cjs",
   outfile: path.join(distDir, "server.cjs"),
+  sourcemap: false,
+  minify: false,
+});
+
+await esbuild.build({
+  entryPoints: [path.join(rootDir, "src", "wait.ts")],
+  bundle: true,
+  platform: "node",
+  target: "node18",
+  format: "cjs",
+  outfile: path.join(distDir, "wait.cjs"),
+  sourcemap: false,
+  minify: false,
+});
+
+await esbuild.build({
+  entryPoints: [path.join(rootDir, "src", "hook.ts")],
+  bundle: true,
+  platform: "node",
+  target: "node18",
+  format: "cjs",
+  outfile: path.join(distDir, "hook.cjs"),
   sourcemap: false,
   minify: false,
 });
@@ -46,6 +68,30 @@ const finalHtml = template
 
 fs.writeFileSync(path.join(distDir, "dashboard.html"), finalHtml, "utf8");
 
+// 2b. Bundle compact inline conversation UI into standalone IIFE
+const inlineUiResult = await esbuild.build({
+  entryPoints: [path.join(rootDir, "src", "ui", "inline.ts")],
+  bundle: true,
+  platform: "browser",
+  target: "es2020",
+  format: "iife",
+  write: false,
+  minify: true,
+});
+
+const inlineJsBundle = inlineUiResult.outputFiles[0].text;
+const inlineCss = fs.readFileSync(path.join(rootDir, "src", "ui", "inline.css"), "utf8");
+const inlineTemplate = fs.readFileSync(
+  path.join(rootDir, "src", "ui", "inline-template.html"),
+  "utf8",
+);
+
+const finalInlineHtml = inlineTemplate
+  .replace("/*__INLINE_CSS__*/", () => inlineCss)
+  .replace("/*__INLINE_JS__*/", () => inlineJsBundle);
+
+fs.writeFileSync(path.join(distDir, "inline.html"), finalInlineHtml, "utf8");
+
 // 3. Compile zero-dependency Windows ConPTY helper (win32 only)
 let conptyInfo = "";
 if (process.platform === "win32") {
@@ -70,5 +116,5 @@ if (process.platform === "win32") {
 }
 
 console.log(
-  `Built dist/server.cjs (${fs.statSync(path.join(distDir, "server.cjs")).size} B), dist/dashboard.html (${fs.statSync(path.join(distDir, "dashboard.html")).size} B)${conptyInfo}`,
+  `Built dist/server.cjs (${fs.statSync(path.join(distDir, "server.cjs")).size} B), dist/wait.cjs (${fs.statSync(path.join(distDir, "wait.cjs")).size} B), dist/hook.cjs (${fs.statSync(path.join(distDir, "hook.cjs")).size} B), dist/dashboard.html (${fs.statSync(path.join(distDir, "dashboard.html")).size} B), dist/inline.html (${fs.statSync(path.join(distDir, "inline.html")).size} B)${conptyInfo}`,
 );

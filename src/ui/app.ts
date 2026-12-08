@@ -11,6 +11,14 @@ import type {
   RoutingStrategy,
 } from "../codex-runner.js";
 import type { UuShell, UuSnapshot } from "../uu/types.js";
+import type {
+  BarkLevel,
+  PushChannel,
+  PushEventKind,
+  PushNotifyConfig,
+  PushSendResult,
+  PushSnapshot,
+} from "../push-notify.js";
 import { icons } from "./icons.js";
 import {
   renderRemoteSettingsSheet,
@@ -20,6 +28,7 @@ import {
 
 type DashboardSnapshotWithUu = DashboardSnapshot & {
   uu?: UuSnapshot;
+  push?: PushSnapshot;
 };
 
 interface ComposeDraft {
@@ -41,8 +50,19 @@ let selectedTaskId: string | null = null;
 let composeNewMode = false;
 let viewMode: "tasks" | "remote" = "tasks";
 let selectedUuDeviceId: string | null = null;
-let selectedUuSession = "orch-default";
+let selectedUuSession = "orch-pwsh";
 let uuBusy = false;
+let uuAliasEditing = false;
+let uuExpandedJobId: string | null = null;
+let uuExpandedJobOutput = "";
+let uuAuditExpanded: boolean | undefined = undefined;
+
+function defaultSessionForPlatform(platform?: string): string {
+  const p = (platform || "").toLowerCase();
+  if (p.includes("mac") || p.includes("darwin")) return "orch-zsh";
+  if (p.includes("linux")) return "orch-bash";
+  return "orch-pwsh";
+}
 let filterTab: "all" | "active" | "done" = "all";
 let settingsOpen = false;
 let advancedComposeOpen = false;
@@ -65,6 +85,95 @@ let pollTimer: number | null = null;
 let clockDriftMs = 0;
 let canSendMessage = false;
 const notifyingIds = new Set<string>();
+let pushDraft: PushNotifyConfig | null = null;
+let pushDraftDirty = false;
+let pushExpanded = false;
+let pushBusy = false;
+let pushTestFeedback: { ok: boolean; text: string } | null = null;
+
+function defaultPushConfig(): PushNotifyConfig {
+  return {
+    enabled: false,
+    channel: "bark",
+    barkTarget: "",
+    barkServerUrl: "https://api.day.app",
+    barkLevel: "timeSensitive",
+    barkSound: "",
+    barkGroup: "Antigravity",
+    barkIcon: "",
+    webhookUrl: "",
+    webhookAuthHeader: "",
+    minDurationSec: 15,
+    notifyOnError: true,
+    notifyOnAskQuestion: true,
+    cooldownSec: 5,
+  };
+}
+
+function getActivePushDraft(): PushNotifyConfig {
+  if (pushDraft) return pushDraft;
+  const base = snapshot?.push?.config ?? defaultPushConfig();
+  pushDraft = { ...base };
+  return pushDraft;
+}
+
+function isDraftPushConfigured(draft: PushNotifyConfig): boolean {
+  if (draft.channel === "webhook") {
+    return /^https?:\/\/\S+/i.test(draft.webhookUrl.trim());
+  }
+  return draft.barkTarget.trim().length > 0;
+}
+
+function syncPushDraftFromDom(): void {
+  const draft = getActivePushDraft();
+  const barkTargetEl = document.getElementById("pushBarkTarget") as HTMLInputElement | null;
+  if (barkTargetEl) draft.barkTarget = barkTargetEl.value;
+  const barkLevelEl = document.getElementById("pushBarkLevel") as HTMLSelectElement | null;
+  if (barkLevelEl) draft.barkLevel = barkLevelEl.value as BarkLevel;
+  const barkSoundEl = document.getElementById("pushBarkSound") as HTMLSelectElement | null;
+  if (barkSoundEl) draft.barkSound = barkSoundEl.value;
+  const barkGroupEl = document.getElementById("pushBarkGroup") as HTMLInputElement | null;
+  if (barkGroupEl) draft.barkGroup = barkGroupEl.value;
+  const webhookUrlEl = document.getElementById("pushWebhookUrl") as HTMLInputElement | null;
+  if (webhookUrlEl) draft.webhookUrl = webhookUrlEl.value;
+  const webhookAuthEl = document.getElementById("pushWebhookAuth") as HTMLInputElement | null;
+  if (webhookAuthEl) draft.webhookAuthHeader = webhookAuthEl.value;
+  const minDurEl = document.getElementById("pushMinDuration") as HTMLSelectElement | null;
+  if (minDurEl) {
+    const val = Number(minDurEl.value);
+    if (Number.isFinite(val)) draft.minDurationSec = val;
+  }
+}
+
+function closeSettingsSheet(): void {
+  settingsOpen = false;
+  pushDraftDirty = false;
+  pushDraft = null;
+  pushTestFeedback = null;
+  pushExpanded = false;
+}
+
+function formatRelativePushTime(ts: number): string {
+  const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (diffSec < 10) return "刚刚";
+  if (diffSec < 60) return `${diffSec}秒前`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`;
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function pushEventLabel(ev: PushEventKind): string {
+  switch (ev) {
+    case "task_completed":
+      return "任务完成";
+    case "task_error":
+      return "异常提醒";
+    case "ask_question":
+      return "等待选择";
+    case "test":
+      return "测试通知";
+  }
+}
 
 function escapeHtml(str: string): string {
   return str
@@ -404,6 +513,188 @@ function renderSidebar(snap: DashboardSnapshotWithUu): string {
   `;
 }
 
+function renderPushSettingsSection(snap: DashboardSnapshotWithUu): string {
+  const draft = getActivePushDraft();
+  const configured = isDraftPushConfigured(draft);
+  const pillCls = draft.enabled ? (configured ? "ok" : "warn") : "";
+  const pillText = draft.enabled
+    ? draft.channel === "bark"
+      ? "已开启 · Bark"
+      : "已开启 · Webhook"
+    : "未开启";
+
+  const minPresets = [
+    [0, "每次回复都提醒"],
+    [5, "超过 5 秒"],
+    [15, "超过 15 秒 (推荐)"],
+    [30, "超过 30 秒"],
+    [60, "超过 60 秒"],
+    [120, "超过 2 分钟"],
+    [300, "超过 5 分钟"],
+  ] as const;
+  const hasPreset = minPresets.some(([v]) => v === draft.minDurationSec);
+
+  const barkSounds = [
+    ["", "默认铃声"],
+    ["bell", "bell (清脆)"],
+    ["glass", "glass (玻璃)"],
+    ["minuet", "minuet (小步舞曲)"],
+    ["birdsong", "birdsong (鸟鸣)"],
+    ["chime", "chime (风铃)"],
+    ["electronic", "electronic (电子)"],
+    ["newmail", "newmail (新邮件)"],
+    ["typewriters", "typewriters (打字机)"],
+    ["silence", "silence (静音)"],
+  ] as const;
+  const hasSoundPreset = barkSounds.some(([v]) => v === draft.barkSound);
+
+  const status = snap.push?.status;
+  let feedbackHtml = "";
+  if (pushTestFeedback) {
+    feedbackHtml = `<div class="push-feedback ${pushTestFeedback.ok ? "ok" : "err"}">${escapeHtml(pushTestFeedback.text)}</div>`;
+  } else if (status) {
+    const label = pushEventLabel(status.event);
+    const ago = formatRelativePushTime(status.sentAt);
+    const detail = status.ok
+      ? `${label}已送达 (${ago}, ${status.elapsedMs}ms)`
+      : `${label}失败 (${ago})：${status.message}`;
+    feedbackHtml = `<div class="push-feedback ${status.ok ? "ok" : "err"}">${escapeHtml(detail)}</div>`;
+  }
+
+  const cardHtml =
+    draft.enabled || pushExpanded
+      ? `
+        <div class="push-card">
+          <div class="seg-group">
+            <button class="seg-btn ${draft.channel === "bark" ? "active" : ""}" data-push-channel="bark">Bark (iOS 推荐)</button>
+            <button class="seg-btn ${draft.channel === "webhook" ? "active" : ""}" data-push-channel="webhook">自定义 Webhook</button>
+          </div>
+          ${
+            draft.channel === "bark"
+              ? `
+                <div class="push-field">
+                  <label class="push-field-label" for="pushBarkTarget">Bark Key / 推送链接</label>
+                  <input id="pushBarkTarget" class="input-compact" type="text" placeholder="粘贴 Bark Key 或完整链接，如 https://api.day.app/xxx" value="${escapeHtml(draft.barkTarget)}" />
+                  <div class="push-hint">App Store 安装免费开源 Bark，打开后直接复制首页链接粘贴即可，也支持自建服务器 URL。</div>
+                </div>
+                <div class="push-grid-2">
+                  <div class="push-field">
+                    <label class="push-field-label" for="pushBarkLevel">通知级别</label>
+                    <select id="pushBarkLevel" class="select-compact">
+                      ${(
+                        [
+                          ["timeSensitive", "时效性通知 (推荐)"],
+                          ["active", "普通提醒"],
+                          ["passive", "静默通知"],
+                          ["critical", "重要警告"],
+                        ] as const
+                      )
+                        .map(
+                          ([val, label]) =>
+                            `<option value="${val}" ${draft.barkLevel === val ? "selected" : ""}>${label}</option>`,
+                        )
+                        .join("")}
+                    </select>
+                  </div>
+                  <div class="push-field">
+                    <label class="push-field-label" for="pushBarkSound">提示铃声</label>
+                    <select id="pushBarkSound" class="select-compact">
+                      ${barkSounds
+                        .map(
+                          ([val, label]) =>
+                            `<option value="${val}" ${draft.barkSound === val ? "selected" : ""}>${label}</option>`,
+                        )
+                        .join("")}
+                      ${
+                        !hasSoundPreset && draft.barkSound
+                          ? `<option value="${escapeHtml(draft.barkSound)}" selected>${escapeHtml(draft.barkSound)}</option>`
+                          : ""
+                      }
+                    </select>
+                  </div>
+                </div>
+                <div class="push-field">
+                  <label class="push-field-label" for="pushBarkGroup">通知分组</label>
+                  <input id="pushBarkGroup" class="input-compact" type="text" placeholder="Antigravity" value="${escapeHtml(draft.barkGroup)}" />
+                </div>
+              `
+              : `
+                <div class="push-field">
+                  <label class="push-field-label" for="pushWebhookUrl">Webhook URL</label>
+                  <input id="pushWebhookUrl" class="input-compact" type="url" placeholder="https://example.com/webhook" value="${escapeHtml(draft.webhookUrl)}" />
+                </div>
+                <div class="push-field">
+                  <label class="push-field-label" for="pushWebhookAuth">Authorization Header</label>
+                  <input id="pushWebhookAuth" class="input-compact" type="password" placeholder="Authorization Header（可选，如 Bearer xxx）" value="${escapeHtml(draft.webhookAuthHeader)}" />
+                </div>
+              `
+          }
+          <div class="setting-row" style="padding:2px 0">
+            <div class="setting-label">
+              <strong>最短耗时阈值</strong>
+              <span>避免简单秒回问答刷屏</span>
+            </div>
+            <select id="pushMinDuration" class="select-compact">
+              ${minPresets
+                .map(
+                  ([val, label]) =>
+                    `<option value="${val}" ${draft.minDurationSec === val ? "selected" : ""}>${label}</option>`,
+                )
+                .join("")}
+              ${
+                !hasPreset
+                  ? `<option value="${draft.minDurationSec}" selected>超过 ${draft.minDurationSec} 秒</option>`
+                  : ""
+              }
+            </select>
+          </div>
+          <div class="setting-row" style="padding:2px 0">
+            <div class="setting-label">
+              <strong>异常 / 超限立即提醒</strong>
+              <span>出错或触达上限时不受耗时限制</span>
+            </div>
+            <button id="pushNotifyErrorBtn" class="switch ${draft.notifyOnError ? "on" : ""}" role="switch" aria-checked="${draft.notifyOnError}">
+              <span class="switch-thumb"></span>
+            </button>
+          </div>
+          <div class="setting-row" style="padding:2px 0">
+            <div class="setting-label">
+              <strong>等待确认时提醒</strong>
+              <span>调用 ask_question 等你做选择时推送</span>
+            </div>
+            <button id="pushNotifyAskBtn" class="switch ${draft.notifyOnAskQuestion ? "on" : ""}" role="switch" aria-checked="${draft.notifyOnAskQuestion}">
+              <span class="switch-thumb"></span>
+            </button>
+          </div>
+          <div class="push-actions">
+            <button id="pushSaveBtn" class="btn primary" ${pushBusy ? "disabled" : ""}>保存配置</button>
+            <button id="pushTestBtn" class="btn" ${pushBusy ? "disabled" : ""}>${pushBusy ? "发送中..." : "发送测试通知"}</button>
+          </div>
+          ${feedbackHtml}
+        </div>
+      `
+      : "";
+
+  return `
+    <div class="sheet-section">
+      <div class="push-section-head">
+        <div class="sheet-section-title push-section-title">${icons.bell(13)} iPhone 完成提醒</div>
+        <span class="push-pill ${pillCls}">${pillText}</span>
+      </div>
+      <div class="setting-row">
+        <div class="setting-label">
+          <strong>任务完成通知手机</strong>
+          <span>Antigravity 完成、出错或等你选择时推送</span>
+        </div>
+        <button id="pushEnabledBtn" class="switch ${draft.enabled ? "on" : ""}" role="switch" aria-checked="${draft.enabled}">
+          <span class="switch-thumb"></span>
+        </button>
+      </div>
+      ${cardHtml}
+    </div>
+  `;
+}
+
 function renderSettingsSheet(snap: DashboardSnapshotWithUu): string {
   const { environment, settings, summary } = snap;
   const q = environment.quota;
@@ -596,6 +887,8 @@ function renderSettingsSheet(snap: DashboardSnapshotWithUu): string {
             </button>
           </div>
         </div>
+
+        ${renderPushSettingsSection(snap)}
 
         <div class="sheet-actions">
           <button class="btn" data-refresh-all style="flex:1">${icons.refresh(13)} 刷新状态</button>
@@ -974,7 +1267,18 @@ function render(): void {
   const sidebarHtml = renderSidebar(snapshot);
   const stageHtml =
     viewMode === "remote"
-      ? renderRemoteStage(snapshot.uu, selectedUuDeviceId, selectedUuSession, uuBusy)
+      ? renderRemoteStage(
+          snapshot.uu,
+          selectedUuDeviceId,
+          selectedUuSession,
+          uuBusy,
+          {
+            aliasEditing: uuAliasEditing,
+            expandedJobId: uuExpandedJobId,
+            expandedJobOutput: uuExpandedJobOutput,
+            auditExpanded: uuAuditExpanded,
+          },
+        )
       : activeTask
         ? renderThreadStage(activeTask)
         : renderNewTaskStage(snapshot);
@@ -1003,7 +1307,7 @@ function bindEvents(): void {
     btn.addEventListener("click", () => {
       viewMode = "tasks";
       composeNewMode = true;
-      settingsOpen = false;
+      closeSettingsSheet();
       render();
     });
   });
@@ -1011,21 +1315,31 @@ function bindEvents(): void {
   document.querySelectorAll<HTMLButtonElement>("[data-open-settings]").forEach((btn) => {
     btn.addEventListener("click", () => {
       syncComposeDraftFromDom();
-      settingsOpen = !settingsOpen;
+      if (settingsOpen) {
+        closeSettingsSheet();
+      } else {
+        settingsOpen = true;
+        if (!pushDraftDirty && snapshot?.push?.config) {
+          pushDraft = { ...snapshot.push.config };
+        }
+        if (!snapshot?.push) {
+          void callAppTool("app_push", { op: "get" });
+        }
+      }
       render();
     });
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-close-settings]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      settingsOpen = false;
+      closeSettingsSheet();
       render();
     });
   });
 
   document.getElementById("settingsBackdrop")?.addEventListener("click", (e) => {
     if (e.target === e.currentTarget) {
-      settingsOpen = false;
+      closeSettingsSheet();
       render();
     }
   });
@@ -1078,7 +1392,7 @@ function bindEvents(): void {
       syncComposeDraftFromDom();
       const next = (btn.dataset.viewMode as "tasks" | "remote") || "tasks";
       viewMode = next;
-      settingsOpen = false;
+      closeSettingsSheet();
       render();
       if (next === "remote") {
         void callAppTool("app_uu_state", { refresh: true });
@@ -1108,7 +1422,17 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLButtonElement>("[data-uu-device]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      selectedUuDeviceId = btn.dataset.uuDevice || null;
+      const nextId = btn.dataset.uuDevice || null;
+      if (nextId !== selectedUuDeviceId) {
+        selectedUuDeviceId = nextId;
+        uuAliasEditing = false;
+        uuExpandedJobId = null;
+        uuExpandedJobOutput = "";
+        const dev = snapshot?.uu?.devices.find((d) => d.deviceId === nextId);
+        const sessions = nextId ? snapshot?.uu?.sessionsByDevice[nextId] || [] : [];
+        selectedUuSession =
+          sessions[0]?.name || defaultSessionForPlatform(dev?.platform);
+      }
       render();
       if (selectedUuDeviceId) {
         void callAppTool("app_uu_act", {
@@ -1162,6 +1486,82 @@ function bindEvents(): void {
       await callAppTool("app_uu_settings", { confirmMode: val });
     });
 
+  document.getElementById("uuEditAliasBtn")?.addEventListener("click", () => {
+    uuAliasEditing = !uuAliasEditing;
+    render();
+    if (uuAliasEditing) {
+      const inp = document.getElementById("uuAliasInput") as HTMLInputElement | null;
+      inp?.focus();
+    }
+  });
+
+  document.getElementById("uuAliasCancelBtn")?.addEventListener("click", () => {
+    uuAliasEditing = false;
+    render();
+  });
+
+  document.getElementById("uuAliasSaveBtn")?.addEventListener("click", async (e) => {
+    const id = (e.currentTarget as HTMLButtonElement).dataset.deviceId;
+    const inp = document.getElementById("uuAliasInput") as HTMLInputElement | null;
+    if (id) {
+      uuAliasEditing = false;
+      await callAppTool("app_uu_act", {
+        op: "set_alias",
+        deviceId: id,
+        alias: inp?.value.trim() || "",
+      });
+    }
+  });
+
+  document.getElementById("uuRevokeTrustBtn")?.addEventListener("click", async (e) => {
+    const id = (e.currentTarget as HTMLButtonElement).dataset.deviceId;
+    if (id) await callAppTool("app_uu_act", { op: "revoke_trust", deviceId: id });
+  });
+
+  document.getElementById("uuAuditToggleHead")?.addEventListener("click", () => {
+    const curJobs = snapshot?.uu?.jobs?.filter(
+      (j) => !selectedUuDeviceId || j.deviceId === selectedUuDeviceId,
+    );
+    const curOpen = uuAuditExpanded ?? (curJobs?.length ?? 0) === 0;
+    uuAuditExpanded = !curOpen;
+    render();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-uu-read-job]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const jobId = btn.dataset.uuReadJob;
+      if (!jobId) return;
+      if (uuExpandedJobId === jobId) {
+        uuExpandedJobId = null;
+        uuExpandedJobOutput = "";
+        render();
+        return;
+      }
+      const res = await app.callServerTool({
+        name: "app_uu_act",
+        arguments: { op: "read_job", jobId, offset: 0 },
+      });
+      const sc = res?.structuredContent as { output?: string } | undefined;
+      uuExpandedJobId = jobId;
+      uuExpandedJobOutput = sc?.output || "(无输出)";
+      render();
+    });
+  });
+
+  document.getElementById("uuSetDefaultBtn")?.addEventListener("click", async (e) => {
+    const id = (e.currentTarget as HTMLButtonElement).dataset.deviceId;
+    if (id) await callAppTool("app_uu_act", { op: "set_default", deviceId: id });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-uu-cancel-job]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const jobId = btn.dataset.uuCancelJob;
+      if (jobId) {
+        await callAppTool("app_uu_act", { op: "cancel_job", jobId });
+      }
+    });
+  });
+
   document.getElementById("uuToggleAllowBtn")?.addEventListener("click", async (e) => {
     const id = (e.currentTarget as HTMLButtonElement).dataset.deviceId;
     if (id) await callAppTool("app_uu_act", { op: "toggle_allow", deviceId: id });
@@ -1185,6 +1585,12 @@ function bindEvents(): void {
       if (!pendingId) return;
       if (act === "approve") {
         await callAppTool("app_uu_act", { op: "approve", pendingId });
+      } else if (act === "approve-trust") {
+        await callAppTool("app_uu_act", {
+          op: "approve",
+          pendingId,
+          trustMinutes: 30,
+        });
       } else if (act === "approve-allow") {
         await callAppTool("app_uu_act", {
           op: "approve",
@@ -1273,6 +1679,137 @@ function bindEvents(): void {
     ?.addEventListener("click", async () => {
       const current = snapshot?.settings.autoNotify !== false;
       await callAppTool("app_settings", { autoNotify: !current });
+    });
+
+  document
+    .getElementById("pushEnabledBtn")
+    ?.addEventListener("click", async () => {
+      syncPushDraftFromDom();
+      const draft = getActivePushDraft();
+      const nextEnabled = !draft.enabled;
+      draft.enabled = nextEnabled;
+      pushTestFeedback = null;
+      if (nextEnabled) {
+        pushExpanded = true;
+        if (isDraftPushConfigured(draft)) {
+          pushDraftDirty = false;
+          await callPushTool({ op: "save", ...draft });
+          return;
+        }
+        pushDraftDirty = true;
+        render();
+        return;
+      }
+      pushExpanded = false;
+      pushDraftDirty = false;
+      await callPushTool({ op: "save", ...draft });
+    });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-push-channel]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      syncPushDraftFromDom();
+      const ch = btn.dataset.pushChannel as PushChannel | undefined;
+      if (!ch) return;
+      const draft = getActivePushDraft();
+      draft.channel = ch;
+      pushDraftDirty = true;
+      pushTestFeedback = null;
+      render();
+    });
+  });
+
+  for (const id of [
+    "pushBarkTarget",
+    "pushBarkLevel",
+    "pushBarkSound",
+    "pushBarkGroup",
+    "pushWebhookUrl",
+    "pushWebhookAuth",
+    "pushMinDuration",
+  ]) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.addEventListener("input", () => {
+      syncPushDraftFromDom();
+      pushDraftDirty = true;
+    });
+    el.addEventListener("change", () => {
+      syncPushDraftFromDom();
+      pushDraftDirty = true;
+    });
+  }
+
+  document
+    .getElementById("pushNotifyErrorBtn")
+    ?.addEventListener("click", () => {
+      syncPushDraftFromDom();
+      const draft = getActivePushDraft();
+      draft.notifyOnError = !draft.notifyOnError;
+      pushDraftDirty = true;
+      render();
+    });
+
+  document
+    .getElementById("pushNotifyAskBtn")
+    ?.addEventListener("click", () => {
+      syncPushDraftFromDom();
+      const draft = getActivePushDraft();
+      draft.notifyOnAskQuestion = !draft.notifyOnAskQuestion;
+      pushDraftDirty = true;
+      render();
+    });
+
+  document
+    .getElementById("pushSaveBtn")
+    ?.addEventListener("click", async () => {
+      syncPushDraftFromDom();
+      const draft = getActivePushDraft();
+      pushBusy = true;
+      pushTestFeedback = null;
+      render();
+      try {
+        const sc = await callPushTool({ op: "save", ...draft });
+        if (sc?.push) {
+          pushDraftDirty = false;
+          pushTestFeedback = { ok: true, text: "推送配置已保存" };
+        } else {
+          pushTestFeedback = { ok: false, text: "保存失败，请重试" };
+        }
+      } finally {
+        pushBusy = false;
+        render();
+      }
+    });
+
+  document
+    .getElementById("pushTestBtn")
+    ?.addEventListener("click", async () => {
+      syncPushDraftFromDom();
+      const draft = getActivePushDraft();
+      pushBusy = true;
+      pushTestFeedback = null;
+      render();
+      try {
+        const sc = await callPushTool({ op: "test", ...draft });
+        const testRes = sc?.testResult as PushSendResult | undefined;
+        if (sc?.push) {
+          pushDraftDirty = false;
+        }
+        if (testRes?.ok) {
+          pushTestFeedback = {
+            ok: true,
+            text: `测试通知已发送 (${testRes.elapsedMs}ms)${testRes.message ? ` · ${testRes.message}` : ""}`,
+          };
+        } else {
+          pushTestFeedback = {
+            ok: false,
+            text: `发送失败：${testRes?.message || "请检查配置与网络连接"}`,
+          };
+        }
+      } finally {
+        pushBusy = false;
+        render();
+      }
     });
 
   document.getElementById("clearBtn")?.addEventListener("click", () => {
@@ -1455,6 +1992,22 @@ function bindEvents(): void {
   });
 }
 
+async function callPushTool(
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown> | null> {
+  try {
+    const res = await app.callServerTool({ name: "app_push", arguments: args });
+    const sc = res.structuredContent as Record<string, unknown> | undefined;
+    if (sc) {
+      applySnapshot(sc);
+      return sc;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 async function callAppTool(
   name: string,
   args: Record<string, unknown>,
@@ -1522,14 +2075,29 @@ function applySnapshot(next: Record<string, unknown>): void {
     if (typeof full.serverTime === "number") {
       clockDriftMs = full.serverTime - Date.now();
     }
-    snapshot = full;
-  } else if ("uu" in next && next.uu && snapshot) {
     snapshot = {
-      ...snapshot,
-      uu: next.uu as UuSnapshot,
+      ...full,
+      push: full.push ?? snapshot?.push,
     };
+  } else if (snapshot) {
+    let changed = false;
+    let updated = snapshot;
+    if ("uu" in next && next.uu) {
+      updated = { ...updated, uu: next.uu as UuSnapshot };
+      changed = true;
+    }
+    if ("push" in next && next.push) {
+      updated = { ...updated, push: next.push as PushSnapshot };
+      changed = true;
+    }
+    if (!changed) return;
+    snapshot = updated;
   } else {
     return;
+  }
+
+  if (snapshot?.push?.config && !pushDraftDirty) {
+    pushDraft = { ...snapshot.push.config };
   }
 
   void drainPendingNotifications(snapshot);
@@ -1616,7 +2184,7 @@ async function init(): Promise<void> {
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && settingsOpen) {
-      settingsOpen = false;
+      closeSettingsSheet();
       render();
     }
   });

@@ -23,20 +23,39 @@ interface InlinePayload {
   pendingNotifications?: PendingNotificationView[];
   deliveredNotificationIds?: string[];
   serverTime?: number;
-  // UU Remote inline fields
+  // UU Remote inline approval fields
   ok?: boolean;
   action?: string;
   deviceId?: string;
+  deviceName?: string;
   session?: string;
+  shell?: string;
+  jobId?: string;
+  status?: string;
   exitCode?: number | null;
   output?: string;
   error?: string;
+  pendingId?: string;
+  found?: boolean;
   pending?: {
     id: string;
+    jobId?: string;
+    deviceId?: string;
     deviceName?: string;
+    session?: string;
+    shell?: string;
     reason?: string;
     dangerous?: boolean;
     command?: string;
+    expiresAt?: number;
+  };
+  uuResolved?: {
+    decision: "approved" | "rejected";
+    status?: string;
+    exitCode?: number | null;
+    message?: string;
+    output?: string;
+    jobId?: string;
   };
 }
 
@@ -120,51 +139,100 @@ function isOwnedNotificationDelivered(data: InlinePayload): boolean {
   return false;
 }
 
+let uuActionBusy = false;
+
+function formatRemainingTtl(expiresAt?: number): string {
+  if (!expiresAt) return "";
+  const remSec = Math.max(0, Math.round((expiresAt - Date.now()) / 1000));
+  if (remSec <= 0) return "已过期";
+  const m = Math.floor(remSec / 60);
+  const s = remSec % 60;
+  return `剩余 ${m}:${s.toString().padStart(2, "0")}`;
+}
+
 function renderUuInline(data: InlinePayload): string {
-  const statusBadge = data.pending
-    ? `<span class="il-badge ${data.pending.dangerous ? "err" : "warn"}">${data.pending.dangerous ? "高危待批" : "待审批"}</span>`
+  const titleName =
+    data.pending?.deviceName || data.deviceName || data.deviceId || "远程终端";
+  const sessionLabel = data.pending?.session || data.session || "orch-pwsh";
+  const shellLabel = data.pending?.shell || data.shell || "";
+
+  // Collapsed summary after approval/rejection
+  if (data.uuResolved) {
+    const r = data.uuResolved;
+    const isRejected = r.decision === "rejected";
+    const badgeCls = isRejected
+      ? "err"
+      : data.ok
+        ? "ok"
+        : r.status === "running" || r.status === "queued"
+          ? "warn"
+          : "err";
+    const badgeText = isRejected
+      ? "已拒绝"
+      : r.status === "running" || r.status === "queued"
+        ? "后台执行中"
+        : typeof r.exitCode === "number"
+          ? `exit ${r.exitCode}`
+          : data.ok
+            ? "已批准"
+            : "执行失败";
+    const preview = r.output
+      ? r.output.slice(0, 600) + (r.output.length > 600 ? "\n... (完整输出见 Dashboard「远程」)" : "")
+      : "";
+    return `
+      <div class="il-card">
+        <div class="il-head">
+          <div class="il-head-left">
+            <span class="il-engine codex">${icons.terminal(11)} UU</span>
+            <span class="il-title">${esc(titleName)}</span>
+            <span class="il-stat">${esc(r.message || "")}${r.jobId ? ` · ${esc(r.jobId)}` : ""}</span>
+          </div>
+          <div class="il-head-right"><span class="il-badge ${badgeCls}">${esc(badgeText)}</span></div>
+        </div>
+        ${preview ? `<div class="il-uu-body"><pre class="il-preview">${esc(preview)}</pre></div>` : ""}
+      </div>
+    `;
+  }
+
+  const p = data.pending;
+  const ttl = formatRemainingTtl(p?.expiresAt);
+  const statusBadge = p
+    ? `<span class="il-badge ${p.dangerous ? "err" : "warn"}">${p.dangerous ? "高危待批" : "待审批"}${ttl ? ` · ${esc(ttl)}` : ""}</span>`
     : data.ok
       ? `<span class="il-badge ok">${typeof data.exitCode === "number" ? `exit ${data.exitCode}` : "成功"}</span>`
-      : `<span class="il-badge err">失败</span>`;
+      : `<span class="il-badge err">不可用</span>`;
 
-  const bodyText = data.pending
-    ? data.pending.command || data.pending.reason || ""
-    : data.error
-      ? data.error
-      : data.output
-        ? data.output.slice(0, 500) + (data.output.length > 500 ? "\n..." : "")
-        : "";
+  const reasonLine = p?.reason || data.error || "";
+  const cmdText = p?.command || (!p && data.output ? data.output.slice(0, 500) : "");
 
   return `
     <div class="il-card">
       <div class="il-head">
         <div class="il-head-left">
-          <span class="il-engine codex">${icons.terminal(11)} UU</span>
-          <span class="il-title">${esc(data.pending?.deviceName || data.deviceId || "远程终端")}</span>
-          <span class="il-stat">${esc(data.action || "")} · ${esc(data.session || "orch-default")}</span>
+          <span class="il-engine codex">${icons.terminal(11)} UU 审批</span>
+          <span class="il-title">${esc(titleName)}</span>
+          <span class="il-stat">${esc(sessionLabel)}${shellLabel ? ` (${esc(shellLabel)})` : ""}</span>
         </div>
         <div class="il-head-right">${statusBadge}</div>
       </div>
-      ${
-        bodyText || data.pending
-          ? `<div class="il-uu-body">
-              ${bodyText ? `<pre class="il-preview">${esc(bodyText)}</pre>` : ""}
-              ${
-                data.pending
-                  ? `<div class="il-uu-actions">
-                      <button class="il-btn primary" data-uu-act="approve" data-pending-id="${esc(data.pending.id)}">${icons.check(11)} 批准</button>
-                      ${
-                        !data.pending.dangerous
-                          ? `<button class="il-btn" data-uu-act="approve-allow" data-pending-id="${esc(data.pending.id)}">批准并加白名单</button>`
-                          : ""
-                      }
-                      <button class="il-btn danger" data-uu-act="reject" data-pending-id="${esc(data.pending.id)}">${icons.x(11)} 拒绝</button>
-                    </div>`
-                  : ""
-              }
-            </div>`
-          : ""
-      }
+      <div class="il-uu-body">
+        ${reasonLine ? `<div class="il-stat" style="margin-bottom:4px">${esc(reasonLine)}</div>` : ""}
+        ${cmdText ? `<pre class="il-preview">${esc(cmdText)}</pre>` : ""}
+        ${
+          p
+            ? `<div class="il-uu-actions">
+                <button class="il-btn primary" data-uu-act="approve" data-pending-id="${esc(p.id)}" ${uuActionBusy ? "disabled" : ""}>${icons.check(11)} ${uuActionBusy ? "执行中..." : "批准执行"}</button>
+                ${
+                  !p.dangerous
+                    ? `<button class="il-btn" data-uu-act="approve-trust" data-pending-id="${esc(p.id)}" ${uuActionBusy ? "disabled" : ""}>信任30分钟</button>
+                       <button class="il-btn" data-uu-act="approve-allow" data-pending-id="${esc(p.id)}" ${uuActionBusy ? "disabled" : ""}>加白名单</button>`
+                    : ""
+                }
+                <button class="il-btn danger" data-uu-act="reject" data-pending-id="${esc(p.id)}" ${uuActionBusy ? "disabled" : ""}>${icons.x(11)} 拒绝</button>
+              </div>`
+            : ""
+        }
+      </div>
     </div>
   `;
 }
@@ -249,7 +317,7 @@ function render(): void {
     return;
   }
 
-  if (payload.deviceId && payload.action) {
+  if (payload.viewType === "uu_approval" || (payload.deviceId && payload.action)) {
     root.innerHTML = renderUuInline(payload);
     bindEvents();
     return;
@@ -395,22 +463,64 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLButtonElement>("[data-uu-act]").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      if (uuActionBusy) return;
       const act = btn.dataset.uuAct;
       const pendingId = btn.dataset.pendingId;
       if (!pendingId) return;
       const op =
-        act === "approve" || act === "approve-allow" ? "approve" : "reject";
+        act === "approve" || act === "approve-allow" || act === "approve-trust"
+          ? "approve"
+          : "reject";
       const args: Record<string, unknown> = { op, pendingId };
       if (act === "approve-allow") args.alsoAllowDevice = true;
-      const res = await app.callServerTool({ name: "app_uu_act", arguments: args });
-      if (res?.structuredContent && payload) {
-        const sc = res.structuredContent as { ok?: boolean; message?: string };
-        payload = {
-          ...payload,
-          ok: Boolean(sc.ok),
-          pending: undefined,
-          output: sc.message || (op === "approve" ? "已批准执行" : "已拒绝"),
-        };
+      if (act === "approve-trust") args.trustMinutes = 30;
+      uuActionBusy = true;
+      render();
+      try {
+        const res = await app.callServerTool({ name: "app_uu_act", arguments: args });
+        if (res?.structuredContent && payload) {
+          const sc = res.structuredContent as {
+            ok?: boolean;
+            message?: string;
+            jobId?: string;
+            status?: string;
+            exitCode?: number | null;
+            output?: string;
+          };
+          const jobId = sc.jobId || payload.pending?.jobId || payload.jobId;
+          payload = {
+            ...payload,
+            ok: Boolean(sc.ok),
+            pending: undefined,
+            uuResolved: {
+              decision: op === "approve" ? "approved" : "rejected",
+              status: sc.status,
+              exitCode: sc.exitCode,
+              message: sc.message || (op === "approve" ? "已批准执行" : "已拒绝"),
+              output: sc.output,
+              jobId,
+            },
+          };
+          render();
+
+          // Metadata-only wake-up message (never embeds untrusted remote stdout)
+          if (canSendMessage && jobId) {
+            const wakeText =
+              op === "approve"
+                ? `[UU Remote] 审批 ${pendingId} 已批准（作业 ${jobId}，状态 ${sc.status || "completed"}${typeof sc.exitCode === "number" ? `，exit=${sc.exitCode}` : ""}）。请调用 \`uu_job\`（op: "read", jobId: "${jobId}"）获取结果并继续。`
+                : `[UU Remote] 审批 ${pendingId}（作业 ${jobId}）已被用户拒绝，请调整方案或向用户确认。`;
+            try {
+              await app.sendMessage({
+                role: "user",
+                content: [{ type: "text", text: wakeText }],
+              });
+            } catch {
+              // Ignore host rejection
+            }
+          }
+        }
+      } finally {
+        uuActionBusy = false;
         render();
       }
     });
@@ -505,7 +615,7 @@ async function drainOwnedNotifications(data: InlinePayload): Promise<void> {
 
 function shouldKeepPolling(data: InlinePayload): boolean {
   if (data.skippedDueToQuota) return false;
-  if (data.deviceId && data.action) return false;
+  if (data.viewType === "uu_approval" || (data.deviceId && data.action)) return false;
   const tasks = getOwnedTasks(data);
   if (tasks.length === 0) return false;
   const anyActive = tasks.some((t) => !isTerminal(t.status));

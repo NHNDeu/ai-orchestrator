@@ -97,4 +97,9 @@ export const icons = {
       `<circle cx="8" cy="8" r="5.6"/><path d="M6 6l4 4M10 6l-4 4"/>`,
       size,
     ),
+  bell: (size = 14) =>
+    svg(
+      `<path d="M4.2 6.8a3.8 3.8 0 0 1 7.6 0c0 3 1.2 4.3 1.7 4.9H2.5c.5-.6 1.7-1.9 1.7-4.9z"/><path d="M6.6 13.4a1.5 1.5 0 0 0 2.8 0"/>`,
+      size,
+    ),
 };

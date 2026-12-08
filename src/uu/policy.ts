@@ -8,6 +8,7 @@ import type {
   UuSettings,
   UuShell,
   UuTermAction,
+  UuTrustGrant,
 } from "./types.js";
 
 const DEFAULT_DENY_PATTERNS: string[] = [
@@ -23,6 +24,7 @@ const DEFAULT_DENY_PATTERNS: string[] = [
   "Invoke-Expression|\\biex\\b",
 ];
 
+export const PENDING_TTL_MS = 15 * 60 * 1000;
 const MAX_AUDIT_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_PENDING_STORED = 50;
 const MAX_AUDIT_IN_MEMORY = 80;
@@ -32,6 +34,30 @@ function writeJsonAtomic(filePath: string, data: unknown): void {
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
   fs.renameSync(tmp, filePath);
+}
+
+export function computePendingDedupeKey(parts: {
+  deviceId: string;
+  session: string;
+  action: UuTermAction;
+  command?: string;
+}): string {
+  const h = crypto.createHash("sha1");
+  h.update(
+    `${parts.deviceId}\0${parts.session}\0${parts.action}\0${(parts.command || "").trim()}`,
+  );
+  return h.digest("hex");
+}
+
+const SYSTEM_SENSITIVE_PATH_PATTERNS: RegExp[] = [
+  /^[a-zA-Z]:[\\/]+(Windows|Program Files|Program Files \(x86\)|ProgramData)([\\/]|$)/i,
+  /^\/(etc|System|usr|bin|sbin|boot|Library|var\/lib)(\/|$)/,
+];
+
+export function isSystemSensitivePath(remotePath: string): boolean {
+  const trimmed = (remotePath || "").trim();
+  if (!trimmed) return false;
+  return SYSTEM_SENSITIVE_PATH_PATTERNS.some((re) => re.test(trimmed));
 }
 
 export interface PolicyDecision {
@@ -60,6 +86,9 @@ export class UuPolicyStore {
       confirmMode: "allowlist",
       skipConfirmForAllowlist: false,
       denyPatterns: [...DEFAULT_DENY_PATTERNS],
+      defaultDevice: undefined,
+      aliases: {},
+      trustGrants: [],
     };
 
     this.load();
@@ -71,6 +100,14 @@ export class UuPolicyStore {
         const raw = JSON.parse(
           fs.readFileSync(this.configPath, "utf8"),
         ) as Partial<UuSettings>;
+        const rawAliases: Record<string, string> = {};
+        if (raw.aliases && typeof raw.aliases === "object") {
+          for (const [k, v] of Object.entries(raw.aliases)) {
+            if (k && typeof v === "string" && v.trim()) {
+              rawAliases[k.trim()] = v.trim();
+            }
+          }
+        }
         this.settings = {
           enabled:
             typeof raw.enabled === "boolean"
@@ -89,13 +126,27 @@ export class UuPolicyStore {
             raw.confirmMode === "allowlist"
               ? raw.confirmMode
               : "allowlist",
-          skipConfirmForAllowlist:
-            typeof raw.skipConfirmForAllowlist === "boolean"
-              ? raw.skipConfirmForAllowlist
-              : this.settings.skipConfirmForAllowlist,
+          // Kept for backward config reading, but high-risk commands can never be bypassed.
+          skipConfirmForAllowlist: Boolean(raw.skipConfirmForAllowlist),
           denyPatterns: Array.isArray(raw.denyPatterns)
             ? raw.denyPatterns.map((s) => String(s)).filter(Boolean)
             : [...DEFAULT_DENY_PATTERNS],
+          defaultDevice:
+            typeof raw.defaultDevice === "string" && raw.defaultDevice.trim()
+              ? raw.defaultDevice.trim()
+              : undefined,
+          aliases: rawAliases,
+          trustGrants: Array.isArray(raw.trustGrants)
+            ? raw.trustGrants.filter(
+                (g): g is UuTrustGrant =>
+                  Boolean(
+                    g &&
+                      typeof g.deviceId === "string" &&
+                      typeof g.expiresAt === "number" &&
+                      g.expiresAt > Date.now(),
+                  ),
+              )
+            : [],
         };
       }
     } catch {
@@ -108,8 +159,26 @@ export class UuPolicyStore {
           fs.readFileSync(this.pendingPath, "utf8"),
         ) as UuPendingRequest[];
         if (Array.isArray(raw)) {
+          const now = Date.now();
           this.pending = raw
             .filter((p) => p && p.status === "pending")
+            .map((p) => ({
+              ...p,
+              jobId: p.jobId || p.id,
+              expiresAt:
+                typeof p.expiresAt === "number"
+                  ? p.expiresAt
+                  : (p.ts || now) + PENDING_TTL_MS,
+              dedupeKey:
+                p.dedupeKey ||
+                computePendingDedupeKey({
+                  deviceId: p.deviceId,
+                  session: p.session,
+                  action: p.action,
+                  command: p.command,
+                }),
+            }))
+            .filter((p) => p.expiresAt > now)
             .slice(-MAX_PENDING_STORED);
         }
       }
@@ -140,10 +209,16 @@ export class UuPolicyStore {
   }
 
   getSettings(): UuSettings {
+    const now = Date.now();
+    const activeGrants = (this.settings.trustGrants ?? []).filter(
+      (g) => g.expiresAt > now,
+    );
     return {
       ...this.settings,
       allowlist: [...this.settings.allowlist],
       denyPatterns: [...this.settings.denyPatterns],
+      aliases: { ...(this.settings.aliases ?? {}) },
+      trustGrants: activeGrants.map((g) => ({ ...g })),
     };
   }
 
@@ -154,6 +229,8 @@ export class UuPolicyStore {
     confirmMode?: UuConfirmMode;
     skipConfirmForAllowlist?: boolean;
     denyPatterns?: string[];
+    defaultDevice?: string | null;
+    aliases?: Record<string, string>;
   }): UuSettings {
     if (typeof patch.enabled === "boolean") {
       this.settings.enabled = patch.enabled;
@@ -181,12 +258,82 @@ export class UuPolicyStore {
         .map((s) => String(s))
         .filter(Boolean);
     }
+    if (patch.defaultDevice !== undefined) {
+      this.settings.defaultDevice =
+        patch.defaultDevice && patch.defaultDevice.trim()
+          ? patch.defaultDevice.trim()
+          : undefined;
+    }
+    if (patch.aliases && typeof patch.aliases === "object") {
+      const next: Record<string, string> = {};
+      for (const [k, v] of Object.entries(patch.aliases)) {
+        if (k.trim() && typeof v === "string" && v.trim()) {
+          next[k.trim()] = v.trim();
+        }
+      }
+      this.settings.aliases = next;
+    }
     try {
       writeJsonAtomic(this.configPath, this.settings);
     } catch {
       // Ignore write error
     }
     return this.getSettings();
+  }
+
+  setDefaultDevice(deviceId: string | undefined): UuSettings {
+    return this.updateSettings({ defaultDevice: deviceId ?? null });
+  }
+
+  setAlias(deviceId: string, alias: string | undefined): UuSettings {
+    const next = { ...(this.settings.aliases ?? {}) };
+    if (!alias || !alias.trim()) {
+      delete next[deviceId];
+    } else {
+      next[deviceId] = alias.trim();
+    }
+    return this.updateSettings({ aliases: next });
+  }
+
+  getAlias(deviceId: string): string | undefined {
+    return this.settings.aliases?.[deviceId];
+  }
+
+  grantTempTrust(deviceId: string, minutes = 30): UuTrustGrant {
+    const now = Date.now();
+    const clampedMin = Math.max(1, Math.min(240, Math.round(minutes)));
+    const grant: UuTrustGrant = {
+      deviceId,
+      createdAt: now,
+      expiresAt: now + clampedMin * 60 * 1000,
+    };
+    const next = (this.settings.trustGrants ?? []).filter(
+      (g) => g.deviceId !== deviceId && g.expiresAt > now,
+    );
+    next.push(grant);
+    this.settings.trustGrants = next;
+    try {
+      writeJsonAtomic(this.configPath, this.settings);
+    } catch { }
+    return { ...grant };
+  }
+
+  revokeTempTrust(deviceId: string): void {
+    const now = Date.now();
+    this.settings.trustGrants = (this.settings.trustGrants ?? []).filter(
+      (g) => g.deviceId !== deviceId && g.expiresAt > now,
+    );
+    try {
+      writeJsonAtomic(this.configPath, this.settings);
+    } catch { }
+  }
+
+  getActiveTrustUntil(deviceId: string): number | undefined {
+    const now = Date.now();
+    const found = (this.settings.trustGrants ?? []).find(
+      (g) => g.deviceId === deviceId && g.expiresAt > now,
+    );
+    return found?.expiresAt;
   }
 
   addToAllowlist(deviceId: string): UuSettings {
@@ -220,10 +367,22 @@ export class UuPolicyStore {
     return null;
   }
 
+  /**
+   * Linear policy pipeline:
+   * 1. enabled=false -> denied
+   * 2. readOnly=true & write action -> denied
+   * 3. read action -> allowed
+   * 4. high-risk denyPatterns -> pending(dangerous=true), NEVER bypassed
+   * 5. confirmMode="always" -> pending
+   * 6. confirmMode="allowlist" & non-allowlisted device -> pending
+   * 7. otherwise -> allowed
+   */
   evaluateModelAccess(params: {
     deviceId: string;
     action: UuTermAction;
     command?: string;
+    remotePath?: string;
+    isFileWrite?: boolean;
   }): PolicyDecision {
     if (!this.settings.enabled) {
       return {
@@ -235,12 +394,13 @@ export class UuPolicyStore {
     }
 
     const isReadAction =
-      params.action === "ls" || params.action === "read";
+      !params.isFileWrite &&
+      (params.action === "ls" || params.action === "read");
 
     if (this.settings.readOnly && !isReadAction) {
       return {
         decision: "denied",
-        reason: `当前处于只读模式（readOnly=true），已拒绝写操作 "${params.action}"。`,
+        reason: `当前处于只读模式（readOnly=true），已拒绝写操作 "${params.isFileWrite ? "file_write" : params.action}"。`,
         dangerous: false,
       };
     }
@@ -253,32 +413,41 @@ export class UuPolicyStore {
       };
     }
 
-    if (
-      this.settings.skipConfirmForAllowlist &&
-      this.isAllowedDevice(params.deviceId)
-    ) {
-      return {
-        decision: "allowed",
-        reason: "白名单设备免审批",
-        dangerous: false,
-      };
-    }
-
+    // High-risk rules ALWAYS come first and can never be bypassed by allowlist, trust grant, or confirmMode
     if (params.action === "exec" && params.command) {
       const hit = this.matchesDangerousPattern(params.command);
       if (hit) {
         return {
           decision: "pending",
-          reason: `命中高危命令规则 (${hit})，必须由用户在 Dashboard「远程」面板手动批准`,
+          reason: `命中高危命令规则 (${hit})，必须由用户手动批准`,
           dangerous: true,
         };
       }
     }
 
+    if (params.isFileWrite && params.remotePath && isSystemSensitivePath(params.remotePath)) {
+      return {
+        decision: "pending",
+        reason: `目标路径属于系统敏感目录 (${params.remotePath})，必须由用户手动批准`,
+        dangerous: true,
+      };
+    }
+
+    // Active temporary trust grant bypasses normal (non-dangerous) confirmation
+    const trustUntil = this.getActiveTrustUntil(params.deviceId);
+    if (trustUntil) {
+      const remMin = Math.max(1, Math.ceil((trustUntil - Date.now()) / 60000));
+      return {
+        decision: "allowed",
+        reason: `临时信任放行（剩余约 ${remMin} 分钟）`,
+        dangerous: false,
+      };
+    }
+
     if (this.settings.confirmMode === "always") {
       return {
         decision: "pending",
-        reason: "当前策略要求每次写操作在面板确认 (confirmMode=always)",
+        reason: "当前策略要求每次写操作人工确认 (confirmMode=always)",
         dangerous: false,
       };
     }
@@ -289,7 +458,7 @@ export class UuPolicyStore {
     ) {
       return {
         decision: "pending",
-        reason: `设备 ${params.deviceId} 不在白名单中，请在 Dashboard「远程」面板确认授权`,
+        reason: `设备 ${params.deviceId} 不在白名单中，请确认授权`,
         dangerous: false,
       };
     }
@@ -301,11 +470,72 @@ export class UuPolicyStore {
     };
   }
 
-  enqueuePending(req: Omit<UuPendingRequest, "id" | "ts" | "status">): UuPendingRequest {
+  /**
+   * Re-check hard guardrails at approval time so stale approvals cannot
+   * execute after the user enabled readOnly or disabled UU Remote.
+   */
+  reevaluateForApproval(
+    item: UuPendingRequest,
+  ): { ok: true } | { ok: false; reason: string } {
+    if (!this.settings.enabled) {
+      return { ok: false, reason: "UU 远程总开关已关闭，已拒绝执行该待审批请求" };
+    }
+    const isReadAction = item.action === "ls" || item.action === "read";
+    if (this.settings.readOnly && !isReadAction) {
+      return { ok: false, reason: "当前已开启只读保护模式，拒绝批准写操作" };
+    }
+    if (Date.now() > item.expiresAt) {
+      return { ok: false, reason: "该待审批请求已过期（超过 15 分钟）" };
+    }
+    return { ok: true };
+  }
+
+  pruneExpiredPending(onExpire?: (item: UuPendingRequest) => void): UuPendingRequest[] {
+    const now = Date.now();
+    const expired: UuPendingRequest[] = [];
+    const alive: UuPendingRequest[] = [];
+    for (const p of this.pending) {
+      if (p.status === "pending" && now > p.expiresAt) {
+        expired.push({ ...p, status: "expired" });
+      } else if (p.status === "pending") {
+        alive.push(p);
+      }
+    }
+    if (expired.length > 0) {
+      this.pending = alive;
+      this.savePending();
+      for (const e of expired) {
+        onExpire?.(e);
+      }
+    }
+    return expired;
+  }
+
+  enqueuePending(
+    req: Omit<UuPendingRequest, "id" | "ts" | "expiresAt" | "dedupeKey" | "status">,
+    onExpire?: (item: UuPendingRequest) => void,
+  ): { item: UuPendingRequest; deduplicated: boolean } {
+    this.pruneExpiredPending(onExpire);
+    const dedupeKey = computePendingDedupeKey({
+      deviceId: req.deviceId,
+      session: req.session,
+      action: req.action,
+      command: req.command,
+    });
+    const existing = this.pending.find(
+      (p) => p.status === "pending" && p.dedupeKey === dedupeKey,
+    );
+    if (existing) {
+      return { item: { ...existing }, deduplicated: true };
+    }
+
+    const now = Date.now();
     const item: UuPendingRequest = {
       ...req,
       id: `uup_${crypto.randomBytes(4).toString("hex")}`,
-      ts: Date.now(),
+      ts: now,
+      expiresAt: now + PENDING_TTL_MS,
+      dedupeKey,
       status: "pending",
     };
     this.pending.unshift(item);
@@ -313,16 +543,30 @@ export class UuPolicyStore {
       this.pending = this.pending.slice(0, MAX_PENDING_STORED);
     }
     this.savePending();
-    return item;
+    return { item: { ...item }, deduplicated: false };
   }
 
-  getPending(): UuPendingRequest[] {
-    return this.pending.filter((p) => p.status === "pending");
+  getPending(onExpire?: (item: UuPendingRequest) => void): UuPendingRequest[] {
+    this.pruneExpiredPending(onExpire);
+    return this.pending
+      .filter((p) => p.status === "pending")
+      .map((p) => ({ ...p }));
+  }
+
+  getPendingById(
+    pendingId: string,
+    onExpire?: (item: UuPendingRequest) => void,
+  ): UuPendingRequest | undefined {
+    this.pruneExpiredPending(onExpire);
+    const found = this.pending.find(
+      (p) => p.id === pendingId && p.status === "pending",
+    );
+    return found ? { ...found } : undefined;
   }
 
   resolvePending(
     pendingId: string,
-    status: "approved" | "rejected",
+    status: "approved" | "rejected" | "expired",
   ): UuPendingRequest | null {
     const idx = this.pending.findIndex(
       (p) => p.id === pendingId && p.status === "pending",

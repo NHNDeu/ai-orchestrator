@@ -2,7 +2,12 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { UuDeviceInfo, UuSessionInfo, UuShell } from "./types.js";
+import type {
+  UuDeviceInfo,
+  UuSessionHasResult,
+  UuSessionInfo,
+  UuShell,
+} from "./types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -316,11 +321,14 @@ export async function listUuSessions(
   return { ok: true, sessions };
 }
 
+const TRANSIENT_OR_OFFLINE_RE =
+  /ETIMEDOUT|timed?\s*out|offline|not\s+logged|disconnect|ECONN|network|unavailable|无法连接|未登录|离线|超时/i;
+
 export async function hasUuSession(
   cliPath: string,
   deviceId: string,
   sessionName: string,
-): Promise<boolean> {
+): Promise<UuSessionHasResult> {
   const id = validateDeviceId(deviceId);
   const name = validateSessionName(sessionName);
   const res = await runUuCli(
@@ -328,7 +336,17 @@ export async function hasUuSession(
     ["term", "-d", id, "has", name],
     8000,
   );
-  return res.ok && res.exitCode === 0;
+  if (res.ok && res.exitCode === 0) {
+    return "exists";
+  }
+  const combinedErr = `${res.error ?? ""}\n${res.stderr}\n${res.stdout}`;
+  if (
+    res.exitCode === 1 &&
+    !TRANSIENT_OR_OFFLINE_RE.test(combinedErr)
+  ) {
+    return "absent";
+  }
+  return "unknown";
 }
 
 export async function renameUuSession(

@@ -16,8 +16,9 @@ interface DoneTaskSummary {
 interface WatchDoneFile {
   watchId?: string;
   notifId?: string;
-  kind?: "batch" | "resume";
+  kind?: "batch" | "resume" | "uu_job";
   batchId?: string;
+  jobId?: string;
   taskIds?: string[];
   title?: string;
   completedAt?: number;
@@ -89,6 +90,10 @@ function writeJsonAtomic(filePath: string, data: unknown): void {
 function formatFallbackDone(data: WatchDoneFile, safeId: string): string {
   if (typeof data.summaryText === "string" && data.summaryText.trim()) {
     return data.summaryText.trim();
+  }
+  if (data.kind === "uu_job" || safeId.startsWith("uu_")) {
+    const jobId = data.jobId || safeId.replace(/^uu_/, "");
+    return `[UU Remote] 作业 ${jobId} 已结束，请调用 \`uu_job\`（op: "read", jobId: "${jobId}"）查看结果。`;
   }
   const tasks = Array.isArray(data.tasks) ? data.tasks : [];
   const okCount = tasks.filter((t) => t.status === "completed").length;
@@ -246,10 +251,10 @@ function main(): void {
 
   pollTimer = setInterval(check, 1500);
   timeoutTimer = setTimeout(() => {
-    finish(
-      `[AI Orchestrator] 等待监听超时（${timeoutSec}s，watchId: ${safeId}），请调用 workers_status 检查当前状态。`,
-      false,
-    );
+    const timeoutMsg = safeId.startsWith("uu_")
+      ? `[UU Remote] 等待监听超时（${timeoutSec}s，watchId: ${safeId}），请调用 uu_job 检查当前状态。`
+      : `[AI Orchestrator] 等待监听超时（${timeoutSec}s，watchId: ${safeId}），请调用 workers_status 检查当前状态。`;
+    finish(timeoutMsg, false);
   }, timeoutSec * 1000);
 }
 

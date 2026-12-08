@@ -1,6 +1,7 @@
 import type {
   UuAuditEntry,
   UuDeviceInfo,
+  UuJobRecord,
   UuPendingRequest,
   UuShell,
   UuSnapshot,
@@ -46,7 +47,41 @@ function decisionLabel(d: UuAuditEntry["decision"]): { text: string; cls: string
       return { text: "超时", cls: "err" };
     case "failed":
       return { text: "失败", cls: "err" };
+    case "cancelled":
+      return { text: "已取消", cls: "warn" };
+    case "expired":
+      return { text: "已过期", cls: "warn" };
   }
+}
+
+function jobStatusBadge(status: UuJobRecord["status"]): { text: string; cls: string } {
+  switch (status) {
+    case "completed":
+      return { text: "已完成", cls: "ok" };
+    case "running":
+      return { text: "运行中", cls: "warn" };
+    case "queued":
+      return { text: "排队中", cls: "warn" };
+    case "pending_approval":
+      return { text: "待审批", cls: "warn" };
+    case "cancelled":
+      return { text: "已取消", cls: "warn" };
+    case "rejected":
+      return { text: "已拒绝", cls: "err" };
+    case "expired":
+      return { text: "已过期", cls: "warn" };
+    case "timeout":
+      return { text: "超时", cls: "err" };
+    case "failed":
+      return { text: "失败", cls: "err" };
+  }
+}
+
+function formatTtl(expiresAt?: number): string {
+  if (!expiresAt) return "";
+  const sec = Math.max(0, Math.round((expiresAt - Date.now()) / 1000));
+  if (sec <= 0) return "已过期";
+  return `剩 ${Math.floor(sec / 60)}:${(sec % 60).toString().padStart(2, "0")}`;
 }
 
 function confirmModeLabel(mode: UuSnapshot["settings"]["confirmMode"]): string {
@@ -97,7 +132,7 @@ export function renderRemoteSidebarBody(
                     <div class="thread-top">
                       <div class="thread-name-wrap">
                         <span class="dot ${d.isOnline ? "completed" : "cancelled"}"></span>
-                        <span class="thread-title">${esc(d.deviceName)}</span>
+                        <span class="thread-title">${d.isDefault ? "★ " : ""}${esc(d.alias || d.deviceName)}</span>
                       </div>
                       <span class="engine-badge ${platformTag(d.platform) === "Mac" ? "claude" : "codex"}">${platformTag(d.platform)}</span>
                     </div>
@@ -196,12 +231,10 @@ export function renderRemoteSettingsSheet(uu: UuSnapshot | undefined): string {
       </div>
       <div class="setting-row">
         <div class="setting-label">
-          <strong>白名单免所有审批</strong>
-          <span>白名单设备跳过普通写操作与高危命令确认</span>
+          <strong>高危命令强制审批</strong>
+          <span>命中 rm -rf / format / shutdown 等高危规则时始终需人工确认，白名单不可跳过</span>
         </div>
-        <button id="uuToggleSkipConfirmBtn" class="switch ${uu.settings.skipConfirmForAllowlist ? "on" : ""}" role="switch" aria-checked="${uu.settings.skipConfirmForAllowlist}">
-          <span class="switch-thumb"></span>
-        </button>
+        <span class="pill ok" style="font-size:10px">始终启用</span>
       </div>
     </div>
 
@@ -221,12 +254,13 @@ export function renderRemoteSettingsSheet(uu: UuSnapshot | undefined): string {
 }
 
 function renderPendingCard(p: UuPendingRequest): string {
+  const ttl = formatTtl(p.expiresAt);
   return `
     <div class="uu-pending-card ${p.dangerous ? "dangerous" : ""}">
       <div class="uu-pending-head">
         <span class="pill ${p.dangerous ? "err" : "warn"}">${p.dangerous ? `${icons.alertTriangle(11)} 高危拦截` : "待批准"}</span>
         <strong>${esc(p.deviceName)}</strong>
-        <span style="font-size:11px;color:var(--cx-muted)">${esc(p.action)} · 会话 ${esc(p.session)} (${esc(p.shell)})</span>
+        <span style="font-size:11px;color:var(--cx-muted)">${esc(p.action)} · 会话 ${esc(p.session)} (${esc(p.shell)})${ttl ? ` · ${esc(ttl)}` : ""}</span>
       </div>
       <div style="font-size:11.5px;color:var(--cx-muted)">${esc(p.reason)}</div>
       ${p.command ? `<pre class="uu-cmd-preview">${esc(p.command)}</pre>` : ""}
@@ -234,7 +268,8 @@ function renderPendingCard(p: UuPendingRequest): string {
         <button class="btn primary" data-uu-act="approve" data-pending-id="${esc(p.id)}">${icons.check(12)} 批准执行</button>
         ${
           !p.dangerous
-            ? `<button class="btn" data-uu-act="approve-allow" data-pending-id="${esc(p.id)}">${icons.shield(12)} 批准并加白名单</button>`
+            ? `<button class="btn" data-uu-act="approve-trust" data-pending-id="${esc(p.id)}">批准并信任30分钟</button>
+               <button class="btn" data-uu-act="approve-allow" data-pending-id="${esc(p.id)}">${icons.shield(12)} 批准并加白名单</button>`
             : ""
         }
         <button class="btn danger" data-uu-act="reject" data-pending-id="${esc(p.id)}">${icons.x(12)} 拒绝</button>
@@ -243,11 +278,19 @@ function renderPendingCard(p: UuPendingRequest): string {
   `;
 }
 
+export interface RemoteStageUiState {
+  aliasEditing?: boolean;
+  expandedJobId?: string | null;
+  expandedJobOutput?: string;
+  auditExpanded?: boolean;
+}
+
 export function renderRemoteStage(
   uu: UuSnapshot | undefined,
   selectedDeviceId: string | null,
   selectedSession: string,
   busy: boolean,
+  uiState: RemoteStageUiState = {},
 ): string {
   if (!uu) {
     return `
@@ -268,6 +311,9 @@ export function renderRemoteStage(
   const activeDev =
     devices.find((d) => d.deviceId === selectedDeviceId) || devices[0] || null;
   const pending = uu.pending || [];
+  const jobItems = activeDev
+    ? (uu.jobs || []).filter((j) => j.deviceId === activeDev.deviceId)
+    : uu.jobs || [];
   const auditItems = activeDev
     ? (uu.audit || []).filter((a) => a.deviceId === activeDev.deviceId)
     : uu.audit || [];
@@ -287,14 +333,29 @@ export function renderRemoteStage(
             activeDev
               ? `<div class="stage-title-row">
                    <span class="dot ${activeDev.isOnline ? "completed" : "cancelled"}"></span>
-                   <h1 class="stage-title">${esc(activeDev.deviceName)}</h1>
+                   <h1 class="stage-title">${esc(activeDev.alias ? `${activeDev.alias} (${activeDev.deviceName})` : activeDev.deviceName)}</h1>
                    <span class="engine-badge ${platformTag(activeDev.platform) === "Mac" ? "claude" : "codex"}">${platformTag(activeDev.platform)}</span>
                  </div>
                  <div class="stage-subtitle">
                    <span>${esc(activeDev.platform)} · ${esc(activeDev.deviceId)}</span>
                    <span>·</span>
-                   <span style="color:${activeDev.allowed ? "var(--cx-green)" : "var(--cx-amber)"}">${activeDev.allowed ? (uu.settings.skipConfirmForAllowlist ? "白名单免审批" : "白名单已授权") : "未在白名单"}</span>
-                 </div>`
+                   <span style="color:${activeDev.allowed ? "var(--cx-green)" : "var(--cx-amber)"}">${activeDev.allowed ? "白名单已授权" : "未在白名单"}</span>
+                   ${activeDev.isDefault ? `<span>·</span><span style="color:var(--cx-green)">★ 默认设备</span>` : ""}
+                   ${
+                     activeDev.trustedUntil && activeDev.trustedUntil > Date.now()
+                       ? `<span>·</span><span style="color:var(--cx-green)">临时信任 剩 ${Math.max(1, Math.ceil((activeDev.trustedUntil - Date.now()) / 60000))}m</span>`
+                       : ""
+                   }
+                 </div>
+                 ${
+                   uiState.aliasEditing
+                     ? `<div style="display:flex;align-items:center;gap:6px;margin-top:6px">
+                          <input id="uuAliasInput" class="input-compact" type="text" value="${esc(activeDev.alias || "")}" placeholder="输入设备别名（留空清除）" style="width:180px" />
+                          <button id="uuAliasSaveBtn" class="btn primary" data-device-id="${esc(activeDev.deviceId)}" style="padding:2px 8px;font-size:11px">保存</button>
+                          <button id="uuAliasCancelBtn" class="btn" style="padding:2px 8px;font-size:11px">取消</button>
+                        </div>`
+                     : ""
+                 }`
               : `<div class="stage-title-row">
                    <span class="dot ${uu.available ? "ok" : "warn"}"></span>
                    <h1 class="stage-title">UU 远程终端</h1>
@@ -305,7 +366,14 @@ export function renderRemoteStage(
         <div class="stage-actions">
           ${
             activeDev
-              ? `<button id="uuToggleAllowBtn" class="btn ${activeDev.allowed ? "" : "primary"}" data-device-id="${esc(activeDev.deviceId)}">${activeDev.allowed ? "移出白名单" : "加入白名单"}</button>
+              ? `<button id="uuEditAliasBtn" class="btn" data-device-id="${esc(activeDev.deviceId)}">别名</button>
+                 <button id="uuSetDefaultBtn" class="btn" data-device-id="${esc(activeDev.deviceId)}">${activeDev.isDefault ? "取消默认" : "设为默认"}</button>
+                 ${
+                   activeDev.trustedUntil && activeDev.trustedUntil > Date.now()
+                     ? `<button id="uuRevokeTrustBtn" class="btn danger" data-device-id="${esc(activeDev.deviceId)}">撤销信任</button>`
+                     : ""
+                 }
+                 <button id="uuToggleAllowBtn" class="btn ${activeDev.allowed ? "" : "primary"}" data-device-id="${esc(activeDev.deviceId)}">${activeDev.allowed ? "移出白名单" : "加入白名单"}</button>
                  <button id="uuKillSessionBtn" class="btn danger" data-device-id="${esc(activeDev.deviceId)}" title="关闭当前会话 ${esc(selectedSession)}">关闭会话</button>`
               : ""
           }
@@ -333,15 +401,62 @@ export function renderRemoteStage(
               : ""
           }
 
+          ${
+            jobItems.length > 0
+              ? `<section class="steps-panel">
+                  <div class="steps-panel-head" style="cursor:default">
+                    <span class="steps-panel-head-left">${icons.terminal(13)} 远端作业与实时输出 · ${jobItems.length} 项</span>
+                    <span style="font-weight:500">会话: <code>${esc(selectedSession)}</code></span>
+                  </div>
+                  <div class="steps-panel-body" style="max-height:none">
+                    ${jobItems
+                      .slice(0, 15)
+                      .map((j) => {
+                        const badge = jobStatusBadge(j.status);
+                        const isActiveJob = j.status === "running" || j.status === "queued";
+                        const durMs = (j.finishedAt ?? Date.now()) - (j.startedAt ?? j.createdAt);
+                        const isExpanded = uiState.expandedJobId === j.id;
+                        const shownOutput = isExpanded
+                          ? (uiState.expandedJobOutput ?? j.outputPreview)
+                          : j.outputPreview;
+                        return `
+                          <div class="uu-audit-item">
+                            <div class="uu-audit-meta">
+                              <div class="uu-audit-meta-left">
+                                <span class="pill ${badge.cls}" style="font-size:10px;padding:0 5px">${badge.text}</span>
+                                <span><code>${esc(j.id)}</code> · ${esc(j.session)} (${esc(j.shell)})</span>
+                                ${j.resultCwd ? `<span style="color:var(--cx-muted)">· ${esc(j.resultCwd)}</span>` : ""}
+                              </div>
+                              <div class="uu-audit-meta-right">
+                                ${typeof j.exitCode === "number" ? `<span>exit=${j.exitCode}</span>` : ""}
+                                <span>${(Math.max(0, durMs) / 1000).toFixed(1)}s</span>
+                                ${j.outputBytes > 0 ? `<button class="btn" style="padding:1px 6px;font-size:10px" data-uu-read-job="${esc(j.id)}">${isExpanded ? "收起日志" : "完整输出"}</button>` : ""}
+                                ${isActiveJob ? `<button class="btn danger" style="padding:1px 6px;font-size:10px" data-uu-cancel-job="${esc(j.id)}">取消</button>` : ""}
+                              </div>
+                            </div>
+                            <div class="uu-audit-cmd">$ ${esc(j.command)}</div>
+                            ${shownOutput ? `<pre class="uu-audit-out" style="${isExpanded ? "max-height:360px" : ""}">${esc(shownOutput)}</pre>` : ""}
+                            ${j.error ? `<div style="font-size:11px;color:var(--cx-muted)">${esc(j.error)}</div>` : ""}
+                          </div>
+                        `;
+                      })
+                      .join("")}
+                  </div>
+                </section>`
+              : ""
+          }
+
           <section class="steps-panel">
-            <div class="steps-panel-head" style="cursor:default">
-              <span class="steps-panel-head-left">${icons.terminal(13)} 远端执行与审计轨迹 · ${auditItems.length} 条记录</span>
+            <div id="uuAuditToggleHead" class="steps-panel-head" style="cursor:pointer">
+              <span class="steps-panel-head-left">${uiState.auditExpanded ?? jobItems.length === 0 ? icons.chevronDown(12) : icons.chevronRight(12)} ${icons.terminal(13)} 审计轨迹 · ${auditItems.length} 条记录</span>
               <span style="font-weight:500">会话: <code>${esc(selectedSession)}</code></span>
             </div>
-            <div class="steps-panel-body" style="max-height:none">
+            ${
+              (uiState.auditExpanded ?? jobItems.length === 0)
+                ? `<div class="steps-panel-body" style="max-height:none">
               ${
                 auditItems.length === 0
-                  ? `<div class="step-row"><span class="txt" style="color:var(--cx-muted)">暂无远程命令记录。在下方输入命令直接执行，或让总指挥调用 <code>uu_term</code>。</span></div>`
+                  ? `<div class="step-row"><span class="txt" style="color:var(--cx-muted)">暂无远程命令记录。在下方输入命令直接执行，或让总指挥调用 <code>uu_exec</code>。</span></div>`
                   : auditItems
                       .slice(0, 30)
                       .map((a) => {
@@ -367,7 +482,9 @@ export function renderRemoteStage(
                       })
                       .join("")
               }
-            </div>
+            </div>`
+                : ""
+            }
           </section>
         </div>
       </div>

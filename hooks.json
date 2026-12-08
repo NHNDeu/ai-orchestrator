@@ -1,5 +1,17 @@
 {
   "ai-orchestrator-wakeup-guard": {
+    "PreToolUse": [
+      {
+        "matcher": ".*ask_question.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/hook.cjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "call_mcp_tool|run_command|.*dispatch_workers.*|.*resume_worker.*|.*workers_status.*",

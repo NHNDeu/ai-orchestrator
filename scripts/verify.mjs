@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
@@ -96,9 +97,17 @@ function createMockUuCli(dir) {
     "utf8",
   );
   const mockSrc = `
+import crypto from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 const stateFile = ${JSON.stringify(statePath)};
+const vfsRoot = ${JSON.stringify(path.join(dir, "mock-remote-fs"))};
 const args = process.argv.slice(2);
+
+function vfsPath(remotePath) {
+  const norm = remotePath.replace(/^[A-Za-z]:[\\\\/]+/, "").replace(/^\\/+/, "").replace(/[\\\\/]+/g, path.sep);
+  return path.join(vfsRoot, norm);
+}
 
 function readState() {
   return JSON.parse(fs.readFileSync(stateFile, "utf8"));
@@ -174,8 +183,19 @@ function main() {
       }
       process.stdout.write("\\x1b[32mMock UU Terminal Ready\\x1b[0m\\r\\nPS C:\\\\> ");
       let buf = "";
+      let currentCwd = devId === "dev_mac_1" ? "/Users/mock" : "C:\\\\Users\\\\mock";
+      let chunkedB64 = "";
+      let pendingTimer = null;
       process.stdin.setEncoding("utf8");
       process.stdin.on("data", (chunk) => {
+        if (chunk.includes("\\x03")) {
+          if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            pendingTimer = null;
+          }
+          process.stdout.write("^C\\r\\nPS " + currentCwd + "> ");
+          return;
+        }
         buf += chunk;
         const lines = buf.split(/[\\r\\n]+/);
         buf = lines.pop() ?? "";
@@ -184,7 +204,17 @@ function main() {
           process.stdout.write(line + "\\r\\n");
           const probeMatch = line.match(/READY_([0-9a-f]+)__/);
           if (probeMatch) {
-            process.stdout.write("__UU_READY_" + probeMatch[1] + "__\\r\\nPS C:\\\\> ");
+            process.stdout.write("__UU_READY_" + probeMatch[1] + "__\\r\\nPS " + currentCwd + "> ");
+            continue;
+          }
+          const appendPsMatch = line.match(/AppendAllText\\(\\$__u_b,\\s*'([^']+)'\\)/);
+          if (appendPsMatch) {
+            chunkedB64 += appendPsMatch[1];
+            continue;
+          }
+          const appendShMatch = line.match(/printf '%s' '([^']+)' >> "\\$__u_b"/);
+          if (appendShMatch) {
+            chunkedB64 += appendShMatch[1];
             continue;
           }
           const beginMatch = line.match(/BEGIN_([0-9a-f]+)__/);
@@ -195,14 +225,130 @@ function main() {
             if (b64Match) {
               const b64 = b64Match[1] || b64Match[2] || "";
               decoded = Buffer.from(b64, "base64").toString("utf8").replace(/^\\ufeff/, "");
+            } else if (chunkedB64) {
+              decoded = Buffer.from(chunkedB64, "base64").toString("utf8").replace(/^\\ufeff/, "");
+              chunkedB64 = "";
+            }
+            const cdMatch = decoded.match(/^\\s*cd\\s+([^\\r\\n]+)/i);
+            if (cdMatch) {
+              currentCwd = cdMatch[1].trim().replace(/^['"]|['"]$/g, "");
+            }
+            const emitDone = (out, ec) => {
+              const cwdB64 = Buffer.from(currentCwd, "utf8").toString("base64");
+              process.stdout.write("__UU_BEGIN_" + reqId + "__\\r\\n");
+              if (out) process.stdout.write(out + "\\r\\n");
+              process.stdout.write("__UU_END_" + reqId + "_" + ec + "_" + cwdB64 + "__\\r\\nPS " + currentCwd + "> ");
+            };
+            const fileMetaMatch = decoded.match(/^# UU_FILE_META:([a-z_]+):([A-Za-z0-9+/=]+)/m);
+            if (fileMetaMatch) {
+              const fop = fileMetaMatch[1];
+              const fp = JSON.parse(Buffer.from(fileMetaMatch[2], "base64").toString("utf8"));
+              let fjson = {};
+              if (fop === "stat") {
+                const realP = vfsPath(fp.path);
+                if (!fs.existsSync(realP)) {
+                  fjson = { exists: false };
+                } else {
+                  const st = fs.statSync(realP);
+                  const isDir = st.isDirectory();
+                  fjson = {
+                    exists: true,
+                    isDirectory: isDir,
+                    size: isDir ? 0 : st.size,
+                    mtimeMs: Math.round(st.mtimeMs),
+                    ...(isDir ? {} : { sha256: crypto.createHash("sha256").update(fs.readFileSync(realP)).digest("hex") }),
+                  };
+                }
+              } else if (fop === "list") {
+                const realP = vfsPath(fp.path);
+                if (!fs.existsSync(realP)) {
+                  fjson = { exists: false, entries: [], truncated: false };
+                } else {
+                  const isDir = fs.statSync(realP).isDirectory();
+                  const entries = isDir
+                    ? fs.readdirSync(realP).sort().map((name) => {
+                        const st = fs.statSync(path.join(realP, name));
+                        return { name, isDirectory: st.isDirectory(), size: st.isDirectory() ? 0 : st.size, mtimeMs: Math.round(st.mtimeMs) };
+                      })
+                    : [];
+                  fjson = { exists: true, isDirectory: isDir, entries, truncated: false };
+                }
+              } else if (fop === "read") {
+                const realP = vfsPath(fp.path);
+                if (!fs.existsSync(realP)) {
+                  fjson = { exists: false };
+                } else if (fs.statSync(realP).isDirectory()) {
+                  fjson = { exists: true, isDirectory: true, error: "Target is a directory" };
+                } else {
+                  const full = fs.readFileSync(realP);
+                  const off = Math.min(full.length, Math.max(0, fp.offset || 0));
+                  const slice = full.subarray(off, off + (fp.length || 65536));
+                  fjson = {
+                    exists: true,
+                    isDirectory: false,
+                    totalBytes: full.length,
+                    offset: off,
+                    length: slice.length,
+                    b64: slice.toString("base64"),
+                    sha256: crypto.createHash("sha256").update(slice).digest("hex"),
+                  };
+                }
+              } else if (fop === "write_chunk") {
+                const realTp = vfsPath(fp.tempPath);
+                fs.mkdirSync(path.dirname(realTp), { recursive: true });
+                const buf = Buffer.from(fp.b64 || "", "base64");
+                if (fp.append) fs.appendFileSync(realTp, buf);
+                else fs.writeFileSync(realTp, buf);
+                fjson = { ok: true, written: buf.length };
+              } else if (fop === "finalize_write") {
+                const realTp = vfsPath(fp.tempPath);
+                const realDst = vfsPath(fp.targetPath);
+                const buf = fs.readFileSync(realTp);
+                const actualSha = crypto.createHash("sha256").update(buf).digest("hex");
+                if (fp.expectedSha256 && actualSha !== fp.expectedSha256) {
+                  fs.unlinkSync(realTp);
+                  fjson = { ok: false, error: "SHA-256 mismatch" };
+                } else if (fp.mode === "create" && fs.existsSync(realDst)) {
+                  fs.unlinkSync(realTp);
+                  fjson = { ok: false, error: "Target file already exists (mode=create)" };
+                } else {
+                  fs.mkdirSync(path.dirname(realDst), { recursive: true });
+                  if (fp.mode === "append" && fs.existsSync(realDst)) {
+                    fs.appendFileSync(realDst, buf);
+                    fs.unlinkSync(realTp);
+                  } else {
+                    fs.renameSync(realTp, realDst);
+                  }
+                  fjson = { ok: true, size: buf.length, sha256: actualSha };
+                }
+              }
+              emitDone("__UU_FJSON_START__" + JSON.stringify(fjson) + "__UU_FJSON_END__", 0);
+              continue;
+            }
+            if (decoded.includes("SLEEP_LONG")) {
+              process.stdout.write("__UU_BEGIN_" + reqId + "__\\r\\nSTARTED_LONG\\r\\n");
+              pendingTimer = setTimeout(() => {
+                pendingTimer = null;
+                const cwdB64 = Buffer.from(currentCwd, "utf8").toString("base64");
+                process.stdout.write("FINISHED_LONG\\r\\n__UU_END_" + reqId + "_0_" + cwdB64 + "__\\r\\n");
+              }, 8000);
+              continue;
+            }
+            if (decoded.includes("BIG_OUTPUT_300K")) {
+              const big = "A".repeat(310000) + "\\nTAIL_MARKER_OK";
+              emitDone(big, 0);
+              continue;
+            }
+            if (decoded.includes("BIG_SCRIPT_MARKER")) {
+              emitDone("BIG_SCRIPT_OK:" + decoded.length, 0);
+              continue;
             }
             let out = "OK";
             let ec = 0;
             if (decoded.includes("中文测试OK")) out = "中文测试OK";
+            else if (decoded.includes("PRINT_CWD")) out = "CWD=" + currentCwd;
             else if (decoded.includes("FAIL_CODE_7")) { out = "err7"; ec = 7; }
-            process.stdout.write("__UU_BEGIN_" + reqId + "__\\r\\n");
-            process.stdout.write(out + "\\r\\n");
-            process.stdout.write("__UU_END_" + reqId + "_" + ec + "__\\r\\nPS C:\\\\> ");
+            emitDone(out, ec);
           }
         }
       });
@@ -282,20 +428,45 @@ async function runUuOfflineSuite() {
         arguments: { enabled: true },
       });
 
-      // Non-allowlisted device queues pending
+      // Non-allowlisted device queues pending with full command + deviceName + jobId + watchCommand
       const pendingExec = await cMock.request("tools/call", {
-        name: "uu_term",
+        name: "uu_exec",
         arguments: {
-          deviceId: "dev_win_1",
-          action: "exec",
+          device: "dev_win_1",
           command: "Write-Output '中文测试OK'",
         },
       });
       assert.equal(pendingExec.structuredContent.ok, false);
-      const pendingId = pendingExec.structuredContent.pending?.id;
-      assert.ok(pendingId, "Expected pending approval id");
+      assert.equal(pendingExec.structuredContent.status, "pending_approval");
+      const pendingObj = pendingExec.structuredContent.pending;
+      assert.ok(pendingObj?.id, "Expected pending approval id");
+      assert.equal(pendingObj.deviceName, "MockWinPC", "Pending must include deviceName");
+      assert.equal(pendingObj.command, "Write-Output '中文测试OK'", "Pending must include command");
+      assert.ok(pendingObj.expiresAt > Date.now(), "Pending must include future expiresAt");
+      assert.ok(pendingExec.structuredContent.watchCommand?.includes("wait.cjs"), "Pending must include watchCommand");
+      const pendingId = pendingObj.id;
+      const pendingJobId = pendingObj.jobId;
 
-      // Approve and add to allowlist
+      // Deduplication: repeating same command returns the exact same pendingId
+      const dupExec = await cMock.request("tools/call", {
+        name: "uu_exec",
+        arguments: {
+          device: "dev_win_1",
+          command: "Write-Output '中文测试OK'",
+        },
+      });
+      assert.equal(dupExec.structuredContent.pending?.id, pendingId, "Duplicate pending must deduplicate");
+
+      // uu_approval returns full approval card payload
+      const approvalCard = await cMock.request("tools/call", {
+        name: "uu_approval",
+        arguments: { pendingId },
+      });
+      assert.equal(approvalCard.structuredContent.ok, true);
+      assert.equal(approvalCard.structuredContent.viewType, "uu_approval");
+      assert.equal(approvalCard.structuredContent.pending?.command, "Write-Output '中文测试OK'");
+
+      // Approve and add to allowlist: returns real output preview, exitCode, and writes watch done file
       const approveRes = await cMock.request("tools/call", {
         name: "app_uu_act",
         arguments: {
@@ -305,25 +476,99 @@ async function runUuOfflineSuite() {
         },
       });
       assert.equal(approveRes.structuredContent.ok, true);
+      assert.equal(approveRes.structuredContent.jobId, pendingJobId);
+      assert.equal(approveRes.structuredContent.exitCode, 0);
+      assert.ok(
+        approveRes.structuredContent.output?.includes("中文测试OK"),
+        "Approve response must return actual output preview",
+      );
       assert.equal(
         approveRes.structuredContent.uu.devices.find((d) => d.deviceId === "dev_win_1")?.allowed,
         true,
       );
 
-      // Subsequent safe exec on allowlisted device runs directly with UTF-8 + exit code
-      const okExec = await cMock.request("tools/call", {
-        name: "uu_term",
-        arguments: {
-          deviceId: "dev_win_1",
-          action: "exec",
-          command: "Write-Output '中文测试OK'",
-        },
+      // Verify wait.cjs wakes immediately for completed uu_<jobId> with metadata-only summary
+      const watchOut = await new Promise((resolve, reject) => {
+        const p = spawn(
+          process.execPath,
+          [waitScriptPath, "--data-dir", mockDataDir, "--watch", `uu_${pendingJobId}`, "--timeout", "10"],
+          { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+        );
+        let out = "";
+        p.stdout.on("data", (d) => { out += d.toString("utf8"); });
+        p.on("error", reject);
+        p.on("close", (code) => {
+          if (code === 0) resolve(out);
+          else reject(new Error(`wait.cjs exited with code ${code}: ${out}`));
+        });
       });
-      assert.equal(okExec.structuredContent.ok, true);
-      assert.equal(okExec.structuredContent.exitCode, 0);
-      assert.ok(okExec.structuredContent.output.includes("中文测试OK"));
+      assert.ok(watchOut.includes(pendingJobId), "wait.cjs must report jobId");
+      assert.ok(!watchOut.includes("中文测试OK"), "wait.cjs wake-up must NOT embed untrusted remote stdout");
 
-      // Non-zero exit code propagation
+      // Auto-device resolution (no device parameter needed when single online allowlisted device exists)
+      // + Persistent session cwd preserved across two calls
+      const cdExec = await cMock.request("tools/call", {
+        name: "uu_exec",
+        arguments: { command: "cd D:\\Workspace\\Repo" },
+      });
+      assert.equal(cdExec.structuredContent.ok, true);
+      assert.equal(cdExec.structuredContent.deviceId, "dev_win_1");
+      assert.equal(cdExec.structuredContent.cwd, "D:\\Workspace\\Repo");
+
+      const pwdExec = await cMock.request("tools/call", {
+        name: "uu_exec",
+        arguments: { device: "MockWin", command: "PRINT_CWD" },
+      });
+      assert.equal(pwdExec.structuredContent.ok, true);
+      assert.ok(pwdExec.structuredContent.output.includes("CWD=D:\\Workspace\\Repo"));
+
+      // Large output >300KB must complete cleanly (fixes 256KB BEGIN eviction hang)
+      const bigOutExec = await cMock.request("tools/call", {
+        name: "uu_exec",
+        arguments: { command: "BIG_OUTPUT_300K" },
+      });
+      assert.equal(bigOutExec.structuredContent.ok, true);
+      assert.equal(bigOutExec.structuredContent.truncated, true);
+      assert.ok(
+        bigOutExec.structuredContent.output.includes("TAIL_MARKER_OK"),
+        "Head/tail truncation must preserve tail marker on >300KB output",
+      );
+
+      // Large script >4KB chunked transfer must succeed
+      const bigScript = "# BIG_SCRIPT_MARKER\n" + "# " + "x".repeat(4500) + "\nWrite-Output 'BIG_SCRIPT_MARKER'";
+      const bigScriptExec = await cMock.request("tools/call", {
+        name: "uu_exec",
+        arguments: { command: bigScript },
+      });
+      assert.equal(bigScriptExec.structuredContent.ok, true);
+      assert.ok(bigScriptExec.structuredContent.output.includes("BIG_SCRIPT_OK:"));
+
+      // Async long command (waitMs=400) transitions to running -> cancel keeps session alive for next command
+      const longExec = await cMock.request("tools/call", {
+        name: "uu_exec",
+        arguments: { command: "SLEEP_LONG", waitMs: 400 },
+      });
+      assert.equal(longExec.structuredContent.ok, true);
+      assert.equal(longExec.structuredContent.status, "running");
+      const longJobId = longExec.structuredContent.jobId;
+      assert.ok(longJobId, "Running job must return jobId");
+
+      const cancelRes = await cMock.request("tools/call", {
+        name: "uu_job",
+        arguments: { op: "cancel", jobId: longJobId },
+      });
+      assert.equal(cancelRes.structuredContent.ok, true);
+      assert.equal(cancelRes.structuredContent.status, "cancelled");
+
+      // Session stays healthy after cancel
+      const afterCancelExec = await cMock.request("tools/call", {
+        name: "uu_exec",
+        arguments: { command: "Write-Output '中文测试OK'" },
+      });
+      assert.equal(afterCancelExec.structuredContent.ok, true);
+      assert.ok(afterCancelExec.structuredContent.output.includes("中文测试OK"));
+
+      // Legacy uu_term compatibility + non-zero exit code propagation
       const failExec = await cMock.request("tools/call", {
         name: "uu_term",
         arguments: {
@@ -335,56 +580,209 @@ async function runUuOfflineSuite() {
       assert.equal(failExec.structuredContent.ok, false);
       assert.equal(failExec.structuredContent.exitCode, 7);
 
-      // Dangerous command cannot be bypassed by allowlist when skipConfirmForAllowlist=false
-      const dangerExec = await cMock.request("tools/call", {
-        name: "uu_term",
-        arguments: {
-          deviceId: "dev_win_1",
-          action: "exec",
-          command: "rm -rf /tmp/danger",
-        },
-      });
-      assert.equal(dangerExec.structuredContent.ok, false);
-      assert.equal(dangerExec.structuredContent.pending?.dangerous, true);
-
-      // Enabling skipConfirmForAllowlist allows allowlisted dev_win_1 without approval,
-      // while non-allowlisted dev_mac_1 still queues pending
+      // Tightened policy: dangerous command CANNOT be bypassed even when skipConfirmForAllowlist=true
       await cMock.request("tools/call", {
         name: "app_uu_settings",
         arguments: { skipConfirmForAllowlist: true },
       });
-      const skipAllowExec = await cMock.request("tools/call", {
-        name: "uu_term",
+      const dangerExec = await cMock.request("tools/call", {
+        name: "uu_exec",
         arguments: {
-          deviceId: "dev_win_1",
-          action: "exec",
-          command: "rm -rf /tmp/safe_in_mock && Write-Output '中文测试OK'",
+          device: "dev_win_1",
+          command: "rm -rf /tmp/danger",
         },
       });
-      assert.equal(skipAllowExec.structuredContent.ok, true);
-      assert.equal(skipAllowExec.structuredContent.pending, undefined);
+      assert.equal(dangerExec.structuredContent.ok, false);
+      assert.equal(dangerExec.structuredContent.status, "pending_approval");
+      assert.equal(dangerExec.structuredContent.pending?.dangerous, true);
+      const dangerPendingId = dangerExec.structuredContent.pending.id;
 
-      const nonAllowExec = await cMock.request("tools/call", {
-        name: "uu_term",
+      // P2: uu_file write + stat + list + read (UTF-8 + offset pagination)
+      const fileWriteRes = await cMock.request("tools/call", {
+        name: "uu_file",
         arguments: {
-          deviceId: "dev_mac_1",
-          action: "exec",
+          op: "write",
+          path: "D:\\proj\\hello.txt",
+          content: "你好UU远程文件传输-0123456789",
+        },
+      });
+      assert.equal(fileWriteRes.structuredContent.ok, true);
+      assert.ok(fileWriteRes.structuredContent.sha256, "uu_file write must return sha256");
+
+      const fileStatRes = await cMock.request("tools/call", {
+        name: "uu_file",
+        arguments: { op: "stat", path: "D:\\proj\\hello.txt" },
+      });
+      assert.equal(fileStatRes.structuredContent.ok, true);
+      assert.equal(fileStatRes.structuredContent.exists, true);
+      assert.equal(fileStatRes.structuredContent.sha256, fileWriteRes.structuredContent.sha256);
+
+      const fileListRes = await cMock.request("tools/call", {
+        name: "uu_file",
+        arguments: { op: "list", path: "D:\\proj" },
+      });
+      assert.equal(fileListRes.structuredContent.ok, true);
+      assert.ok(fileListRes.structuredContent.entries.some((e) => e.name === "hello.txt"));
+
+      const fileReadRes = await cMock.request("tools/call", {
+        name: "uu_file",
+        arguments: { op: "read", path: "D:\\proj\\hello.txt" },
+      });
+      assert.equal(fileReadRes.structuredContent.ok, true);
+      assert.equal(fileReadRes.structuredContent.content, "你好UU远程文件传输-0123456789");
+      assert.equal(fileReadRes.structuredContent.eof, true);
+
+      // P2: uu_file push & pull with local files + SHA-256 verification
+      const localSrc = path.join(uuTempDir, "push-src.bin");
+      const localDst = path.join(uuTempDir, "pull-dst.bin");
+      const samplePayload = Buffer.from("PUSH_PULL_VERIFY_" + "Z".repeat(70000), "utf8");
+      fs.writeFileSync(localSrc, samplePayload);
+      const pushRes = await cMock.request("tools/call", {
+        name: "uu_file",
+        arguments: { op: "push", path: "D:\\proj\\transferred.bin", localPath: localSrc },
+      });
+      assert.equal(pushRes.structuredContent.ok, true);
+      assert.equal(pushRes.structuredContent.size, samplePayload.length);
+
+      const pullRes = await cMock.request("tools/call", {
+        name: "uu_file",
+        arguments: { op: "pull", path: "D:\\proj\\transferred.bin", localPath: localDst },
+      });
+      assert.equal(pullRes.structuredContent.ok, true);
+      assert.equal(pullRes.structuredContent.sha256, pushRes.structuredContent.sha256);
+      assert.deepEqual(fs.readFileSync(localDst), samplePayload);
+
+      // P2: uu_devices alias & default
+      const aliasRes = await cMock.request("tools/call", {
+        name: "uu_devices",
+        arguments: { op: "alias", device: "dev_win_1", alias: "家里主力机" },
+      });
+      assert.equal(aliasRes.structuredContent.ok, true);
+      const aliasExec = await cMock.request("tools/call", {
+        name: "uu_exec",
+        arguments: { device: "家里主力机", command: "Write-Output '中文测试OK'" },
+      });
+      assert.equal(aliasExec.structuredContent.ok, true);
+      assert.equal(aliasExec.structuredContent.deviceId, "dev_win_1");
+
+      // P2: High-risk system path write triggers dangerous pending + fires mobile webhook push
+      const pushHits = [];
+      const webhookServer = http.createServer((req, res) => {
+        let body = "";
+        req.on("data", (d) => { body += d.toString("utf8"); });
+        req.on("end", () => {
+          pushHits.push(body);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end('{"ok":true}');
+        });
+      });
+      await new Promise((resolve) => webhookServer.listen(0, "127.0.0.1", resolve));
+      const whPort = webhookServer.address().port;
+      try {
+        await cMock.request("tools/call", {
+          name: "app_push",
+          arguments: {
+            op: "save",
+            enabled: true,
+            channel: "webhook",
+            webhookUrl: `http://127.0.0.1:${whPort}/uu-alert`,
+          },
+        });
+        const sysWriteRes = await cMock.request("tools/call", {
+          name: "uu_file",
+          arguments: {
+            op: "write",
+            path: "C:\\Windows\\system_test.ini",
+            content: "danger=1",
+          },
+        });
+        assert.equal(sysWriteRes.structuredContent.ok, false);
+        assert.equal(sysWriteRes.structuredContent.status, "pending_approval");
+        assert.equal(sysWriteRes.structuredContent.pending?.dangerous, true);
+        // Allow async best-effort webhook push to arrive
+        await new Promise((r) => setTimeout(r, 350));
+        assert.ok(pushHits.length >= 1, "High-risk UU pending must trigger configured webhook push");
+      } finally {
+        webhookServer.close();
+      }
+
+      // P2: 30-minute temporary trust on non-allowlisted dev_mac_1
+      const macPending = await cMock.request("tools/call", {
+        name: "uu_exec",
+        arguments: {
+          device: "dev_mac_1",
           command: "echo mac",
         },
       });
-      assert.equal(nonAllowExec.structuredContent.ok, false);
-      assert.ok(nonAllowExec.structuredContent.pending?.id);
+      assert.equal(macPending.structuredContent.ok, false);
+      const macPendingId = macPending.structuredContent.pending?.id;
+      assert.ok(macPendingId);
 
-      // readOnly hard-denies exec & kill, allows ls & read
+      const trustApprove = await cMock.request("tools/call", {
+        name: "app_uu_act",
+        arguments: { op: "approve", pendingId: macPendingId, trustMinutes: 30 },
+      });
+      assert.equal(trustApprove.structuredContent.ok, true);
+
+      // Subsequent normal command on dev_mac_1 runs directly under temporary trust
+      const trustedExec = await cMock.request("tools/call", {
+        name: "uu_exec",
+        arguments: { device: "dev_mac_1", command: "Write-Output '中文测试OK'" },
+      });
+      assert.equal(trustedExec.structuredContent.ok, true);
+
+      // High-risk command on trusted dev_mac_1 STILL requires manual approval
+      const trustedDanger = await cMock.request("tools/call", {
+        name: "uu_exec",
+        arguments: { device: "dev_mac_1", command: "rm -rf /tmp/never_bypass" },
+      });
+      assert.equal(trustedDanger.structuredContent.ok, false);
+      assert.equal(trustedDanger.structuredContent.pending?.dangerous, true);
+
+      // Revoking trust restores approval requirement for normal commands on dev_mac_1
+      await cMock.request("tools/call", {
+        name: "app_uu_act",
+        arguments: { op: "revoke_trust", deviceId: "dev_mac_1" },
+      });
+      const afterRevokeExec = await cMock.request("tools/call", {
+        name: "uu_exec",
+        arguments: { device: "dev_mac_1", command: "echo after_revoke" },
+      });
+      assert.equal(afterRevokeExec.structuredContent.ok, false);
+      assert.equal(afterRevokeExec.structuredContent.status, "pending_approval");
+
+      // readOnly hard-denies exec & uu_file write, allows uu_file read & ls
       await cMock.request("tools/call", {
         name: "app_uu_settings",
         arguments: { readOnly: true },
       });
+      const roFileRead = await cMock.request("tools/call", {
+        name: "uu_file",
+        arguments: { op: "read", device: "dev_win_1", path: "D:\\proj\\hello.txt" },
+      });
+      assert.equal(roFileRead.structuredContent.ok, true);
+      const roFileWrite = await cMock.request("tools/call", {
+        name: "uu_file",
+        arguments: { op: "write", device: "dev_win_1", path: "D:\\proj\\ro.txt", content: "x" },
+      });
+      assert.equal(roFileWrite.structuredContent.ok, false);
+      assert.equal(roFileWrite.structuredContent.status, "denied");
+
+      const roApprove = await cMock.request("tools/call", {
+        name: "app_uu_act",
+        arguments: { op: "approve", pendingId: dangerPendingId },
+      });
+      assert.equal(
+        roApprove.structuredContent.ok,
+        false,
+        "Approving a pending write command after enabling readOnly must be rejected",
+      );
       const roExec = await cMock.request("tools/call", {
-        name: "uu_term",
-        arguments: { deviceId: "dev_win_1", action: "exec", command: "echo no" },
+        name: "uu_exec",
+        arguments: { device: "dev_win_1", command: "echo no" },
       });
       assert.equal(roExec.structuredContent.ok, false);
+      assert.equal(roExec.structuredContent.status, "denied");
       assert.equal(roExec.structuredContent.pending, undefined);
 
       const roLs = await cMock.request("tools/call", {
@@ -457,7 +855,7 @@ if (uuOnly) {
 
     const toolsList = await client.request("tools/list", {});
     const tools = toolsList.tools;
-    assert.equal(tools.length, 18, `Expected 18 tools, got ${tools.length}`);
+    assert.equal(tools.length, 23, `Expected 23 tools, got ${tools.length}`);
     for (const t of tools) {
       const fullName = `mcp_ai-orchestrator_hub_${t.name}`;
       assert.ok(
@@ -472,22 +870,36 @@ if (uuOnly) {
     const resumeTool = tools.find((t) => t.name === "resume_worker");
     assert.deepEqual(resumeTool._meta?.ui?.visibility, ["model", "app"]);
     assert.equal(resumeTool._meta?.ui?.resourceUri, "ui://ai-orchestrator/inline.html");
-    const uuTermTool = tools.find((t) => t.name === "uu_term");
-    assert.equal(uuTermTool._meta?.ui?.resourceUri, "ui://ai-orchestrator/inline.html");
+    // Only uu_approval binds inline UI; normal UU tools emit zero UI cards
+    const uuApprovalTool = tools.find((t) => t.name === "uu_approval");
+    assert.equal(uuApprovalTool?._meta?.ui?.resourceUri, "ui://ai-orchestrator/inline.html");
+    for (const noUiTool of ["uu_devices", "uu_exec", "uu_file", "uu_job", "uu_term"]) {
+      const t = tools.find((x) => x.name === noUiTool);
+      assert.ok(t, `Missing tool ${noUiTool}`);
+      assert.equal(t._meta?.ui?.resourceUri, undefined, `${noUiTool} must not bind an inline UI card`);
+    }
     const appNotifyTool = tools.find((t) => t.name === "app_notify");
     assert.ok(appNotifyTool, "Missing tool app_notify");
     assert.deepEqual(appNotifyTool._meta?.ui?.visibility, ["app"]);
+    const appPushTool = tools.find((t) => t.name === "app_push");
+    assert.ok(appPushTool, "Missing tool app_push");
+    assert.deepEqual(appPushTool._meta?.ui?.visibility, ["app"]);
     for (const reqName of [
       "uu_devices",
+      "uu_exec",
+      "uu_file",
+      "uu_job",
+      "uu_approval",
       "uu_term",
       "app_uu_state",
       "app_uu_act",
       "app_uu_settings",
       "app_notify",
+      "app_push",
     ]) {
       assert.ok(tools.some((t) => t.name === reqName), `Missing tool ${reqName}`);
     }
-    console.log("[2/6] tools/list & <=64 char prefix checks OK (18 tools)");
+    console.log("[2/6] tools/list & <=64 char prefix checks OK (23 tools)");
 
     const resRead = await client.request("resources/read", {
       uri: "ui://ai-orchestrator/dashboard.html",
@@ -593,7 +1005,10 @@ if (uuOnly) {
   console.log("[8/9] Watcher & hook lifecycle verification OK");
 
   await runAgyClaudeBackendSuite();
-  console.log("[9/9] Antigravity CLI (agy) Claude dual-backend verification OK");
+  console.log("[9/10] Antigravity CLI (agy) Claude dual-backend verification OK");
+
+  await runPushNotifySuite();
+  console.log("[10/10] iPhone push notification (Bark/Webhook + hooks) verification OK");
 }
 
 async function runCodexResilienceSuite() {
@@ -1092,6 +1507,7 @@ async function runHookLifecycleSuite() {
   const hookJsonPath = path.join(pluginRoot, "hooks.json");
   assert.ok(fs.existsSync(hookJsonPath), "hooks.json must exist at plugin root");
   const parsedHooksJson = JSON.parse(fs.readFileSync(hookJsonPath, "utf8"));
+  assert.ok(parsedHooksJson["ai-orchestrator-wakeup-guard"]?.PreToolUse);
   assert.ok(parsedHooksJson["ai-orchestrator-wakeup-guard"]?.PostToolUse);
   assert.ok(parsedHooksJson["ai-orchestrator-wakeup-guard"]?.PreInvocation);
   assert.ok(parsedHooksJson["ai-orchestrator-wakeup-guard"]?.Stop);
@@ -1487,6 +1903,464 @@ class MockAgy {
   } finally {
     try {
       fs.rmSync(agyTempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch { }
+  }
+}
+
+async function runPushNotifySuite() {
+  const received = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      let parsedBody = {};
+      try {
+        parsedBody = JSON.parse(rawBody);
+      } catch {
+        parsedBody = { rawBody };
+      }
+      received.push({
+        method: req.method,
+        url: req.url,
+        headers: req.headers,
+        body: parsedBody,
+      });
+
+      if (req.url === "/push") {
+        if (parsedBody.device_key === "invalid_key") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ code: 400, message: "invalid device key" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ code: 200, message: "success" }));
+        return;
+      }
+
+      if (req.url === "/hook") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end("not found");
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const pushTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-push-verify-"));
+  const mcpDataDir = path.join(pushTempDir, "mcp-data");
+  const hookDataDir = path.join(pushTempDir, "hook-data");
+  fs.mkdirSync(path.join(hookDataDir, "watches"), { recursive: true });
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const waitForCount = async (targetCount, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (received.length >= targetCount) return true;
+      await sleep(50);
+    }
+    return received.length >= targetCount;
+  };
+
+  try {
+    // 1. MCP app_push save / get / test + secret isolation checks
+    const client = new McpTestClient(mcpDataDir);
+    try {
+      await client.request("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "push-verify", version: "2.0.0" },
+      });
+      client.notify("notifications/initialized", {});
+
+      const secretBarkTarget = `${baseUrl}/barkKeySecret_01/extraText`;
+      const secretAuthHeader = "Bearer super-secret-token-xyz";
+
+      const saveRes = await client.request("tools/call", {
+        name: "app_push",
+        arguments: {
+          op: "save",
+          enabled: true,
+          channel: "bark",
+          barkTarget: secretBarkTarget,
+          barkLevel: "timeSensitive",
+          barkGroup: "Antigravity",
+          webhookAuthHeader: secretAuthHeader,
+          minDurationSec: 15,
+          notifyOnError: true,
+          notifyOnAskQuestion: true,
+        },
+      });
+      assert.equal(saveRes.structuredContent.ok, true);
+      assert.equal(saveRes.structuredContent.push.configured, true);
+      assert.equal(saveRes.structuredContent.push.config.barkTarget, secretBarkTarget);
+
+      const getRes = await client.request("tools/call", {
+        name: "app_push",
+        arguments: { op: "get" },
+      });
+      assert.equal(getRes.structuredContent.push.config.barkTarget, secretBarkTarget);
+
+      // Secret isolation: model-facing tools must NOT expose push secrets
+      const dashRes = await client.request("tools/call", {
+        name: "open_dashboard",
+        arguments: {},
+      });
+      assert.equal(dashRes.structuredContent.push, undefined);
+      assert.ok(!JSON.stringify(dashRes).includes("barkKeySecret_01"));
+      assert.ok(!JSON.stringify(dashRes).includes("super-secret-token-xyz"));
+
+      const envRes = await client.request("tools/call", {
+        name: "codex_env",
+        arguments: { refresh: false },
+      });
+      assert.equal(envRes.structuredContent.push, undefined);
+      assert.ok(!JSON.stringify(envRes).includes("barkKeySecret_01"));
+
+      // App-only app_state DOES include push snapshot
+      const stateRes = await client.request("tools/call", {
+        name: "app_state",
+        arguments: {},
+      });
+      assert.equal(stateRes.structuredContent.push.configured, true);
+
+      // Bark test push
+      const barkTestRes = await client.request("tools/call", {
+        name: "app_push",
+        arguments: { op: "test" },
+      });
+      assert.equal(barkTestRes.structuredContent.ok, true);
+      assert.equal(received.length, 1);
+      assert.equal(received[0].method, "POST");
+      assert.equal(received[0].url, "/push");
+      assert.equal(received[0].body.device_key, "barkKeySecret_01");
+      assert.equal(received[0].body.level, "timeSensitive");
+      assert.equal(received[0].body.group, "Antigravity");
+      assert.ok(received[0].body.title.includes("测试通知"));
+      assert.ok(received[0].body.subtitle);
+      assert.ok(received[0].body.body);
+
+      // Bark error code 400 -> ok: false & persisted in push-status.json
+      const errTestRes = await client.request("tools/call", {
+        name: "app_push",
+        arguments: {
+          op: "test",
+          channel: "bark",
+          barkTarget: `${baseUrl}/invalid_key`,
+        },
+      });
+      assert.equal(errTestRes.structuredContent.ok, false);
+      assert.equal(errTestRes.structuredContent.testResult.ok, false);
+      assert.ok(errTestRes.structuredContent.testResult.message.includes("invalid device key"));
+      const savedStatus = JSON.parse(
+        fs.readFileSync(path.join(mcpDataDir, "push-status.json"), "utf8"),
+      );
+      assert.equal(savedStatus.ok, false);
+      assert.ok(savedStatus.message.includes("invalid device key"));
+
+      // Webhook test push
+      const hookTestRes = await client.request("tools/call", {
+        name: "app_push",
+        arguments: {
+          op: "test",
+          channel: "webhook",
+          webhookUrl: `${baseUrl}/hook`,
+          webhookAuthHeader: secretAuthHeader,
+        },
+      });
+      assert.equal(hookTestRes.structuredContent.ok, true);
+      const lastHookReq = received[received.length - 1];
+      assert.equal(lastHookReq.url, "/hook");
+      assert.equal(lastHookReq.headers.authorization, secretAuthHeader);
+      assert.equal(lastHookReq.body.source, "antigravity");
+      assert.equal(lastHookReq.body.event, "test");
+    } finally {
+      await client.close();
+    }
+
+    // 2. Hook lifecycle end-to-end push checks
+    received.length = 0;
+    fs.writeFileSync(
+      path.join(hookDataDir, "push-notify.json"),
+      JSON.stringify({
+        enabled: true,
+        channel: "bark",
+        barkTarget: `${baseUrl}/hookBarkKey`,
+        barkLevel: "timeSensitive",
+        barkGroup: "Antigravity",
+        minDurationSec: 15,
+        notifyOnError: true,
+        notifyOnAskQuestion: true,
+        cooldownSec: 5,
+      }),
+      "utf8",
+    );
+
+    const invokePushHook = (payload, extraEnv = {}) =>
+      new Promise((resolve, reject) => {
+        const p = spawn("node", [hookScriptPath], {
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+          env: { ...process.env, PLUGIN_DATA: hookDataDir, ...extraEnv },
+        });
+        let out = "";
+        let err = "";
+        p.stdout.on("data", (d) => { out += d.toString("utf8"); });
+        p.stderr.on("data", (d) => { err += d.toString("utf8"); });
+        p.once("close", (code) => {
+          if (code !== 0) {
+            reject(new Error(`hook.cjs exited ${code}: ${err}`));
+            return;
+          }
+          resolve(JSON.parse(out.trim()));
+        });
+        p.stdin.end(JSON.stringify(payload));
+      });
+
+    const projectDir = path.join(pushTempDir, "my-awesome-repo");
+    fs.mkdirSync(projectDir, { recursive: true });
+    const transcriptFile = path.join(pushTempDir, "transcript.jsonl");
+    fs.writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({ type: "USER_INPUT", content: "implement push" }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          source: "MODEL",
+          content: "已完成 **Bark** 推送集成与测试验证。",
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // 2a. Short task (< 15s) does NOT push
+    await invokePushHook({
+      hookEventName: "PreInvocation",
+      conversationId: "conv-short",
+      invocationNum: 1,
+      cwd: projectDir,
+      lastUserInput: "quick question",
+    });
+    await invokePushHook({
+      hookEventName: "Stop",
+      conversationId: "conv-short",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      continuationActive: false,
+      cwd: projectDir,
+      transcriptPath: transcriptFile,
+    });
+    await sleep(300);
+    assert.equal(received.length, 0, "Short task (< minDurationSec) must not push");
+
+    // 2b. Long task (> 15s) DOES push with project, user task & reply preview
+    const pushStatePath = path.join(hookDataDir, "watches", "push-state.json");
+    const st = JSON.parse(fs.readFileSync(pushStatePath, "utf8"));
+    st["conv-long"] = {
+      startedAt: Date.now() - 25_000,
+      waitingBackground: false,
+      cwd: projectDir,
+      lastUserInput: "实现 iPhone 完成提醒功能",
+      updatedAt: Date.now(),
+    };
+    fs.writeFileSync(pushStatePath, JSON.stringify(st), "utf8");
+
+    await invokePushHook({
+      hookEventName: "Stop",
+      conversationId: "conv-long",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      continuationActive: false,
+      cwd: projectDir,
+      transcriptPath: transcriptFile,
+    });
+    assert.ok(await waitForCount(1), "Long task Stop must trigger detached push");
+    assert.ok(received[0].body.title.includes("任务完成"));
+    assert.ok(received[0].body.subtitle.includes("my-awesome-repo"));
+    assert.ok(received[0].body.body.includes("实现 iPhone 完成提醒功能"));
+    assert.ok(received[0].body.body.includes("Bark"));
+
+    const pushStatusOnDisk = JSON.parse(
+      fs.readFileSync(path.join(hookDataDir, "push-status.json"), "utf8"),
+    );
+    assert.equal(pushStatusOnDisk.ok, true);
+    assert.equal(pushStatusOnDisk.event, "task_completed");
+
+    // 2c. Stop with fullyIdle: false does NOT push and sets waitingBackground=true
+    await invokePushHook({
+      hookEventName: "PreInvocation",
+      conversationId: "conv-bg",
+      invocationNum: 1,
+      cwd: projectDir,
+      lastUserInput: "background task",
+    });
+    await invokePushHook({
+      hookEventName: "Stop",
+      conversationId: "conv-bg",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: false,
+      continuationActive: false,
+    });
+    await sleep(300);
+    assert.equal(received.length, 1, "fullyIdle=false must not push");
+    const stBg = JSON.parse(fs.readFileSync(pushStatePath, "utf8"));
+    assert.equal(stBg["conv-bg"]?.waitingBackground, true);
+
+    // 2d. USER_CANCELED does NOT push
+    stBg["conv-cancel"] = {
+      startedAt: Date.now() - 30_000,
+      waitingBackground: false,
+      cwd: projectDir,
+      updatedAt: Date.now(),
+    };
+    fs.writeFileSync(pushStatePath, JSON.stringify(stBg), "utf8");
+    await invokePushHook({
+      hookEventName: "Stop",
+      conversationId: "conv-cancel",
+      terminationReason: "USER_CANCELED",
+      fullyIdle: true,
+      continuationActive: false,
+    });
+    await sleep(300);
+    assert.equal(received.length, 1, "USER_CANCELED must not push");
+
+    // 2e. ERROR termination pushes immediately even with short duration
+    await invokePushHook({
+      hookEventName: "PreInvocation",
+      conversationId: "conv-err",
+      invocationNum: 1,
+      cwd: projectDir,
+      lastUserInput: "failing build",
+    });
+    await invokePushHook({
+      hookEventName: "Stop",
+      conversationId: "conv-err",
+      terminationReason: "ERROR",
+      error: "tsc failed with exit code 2",
+      fullyIdle: true,
+      continuationActive: false,
+      cwd: projectDir,
+    });
+    assert.ok(await waitForCount(2), "ERROR termination must push");
+    assert.ok(received[1].body.title.includes("出错"));
+    assert.ok(received[1].body.body.includes("tsc failed with exit code 2"));
+
+    // 2f. PreToolUse(ask_question) returns decision=allow and pushes + cooldown dedupes repeat
+    const askOut = await invokePushHook({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-ask",
+      cwd: projectDir,
+      toolCall: {
+        id: "ask_1",
+        name: "ask_question",
+        args: {
+          questions: [{ question: "你希望使用哪种推送方式？" }],
+        },
+      },
+    });
+    assert.equal(askOut.decision, "allow", "PreToolUse must return decision=allow");
+    assert.ok(await waitForCount(3), "ask_question PreToolUse must trigger push");
+    assert.ok(received[2].body.title.includes("等你做决定"));
+    assert.ok(received[2].body.body.includes("你希望使用哪种推送方式"));
+
+    // Cooldown suppresses immediate second ask_question on same conversation
+    const askOut2 = await invokePushHook({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-ask",
+      cwd: projectDir,
+      toolCall: {
+        id: "ask_2",
+        name: "ask_question",
+        args: { questions: [{ question: "重复问题" }] },
+      },
+    });
+    assert.equal(askOut2.decision, "allow");
+    await sleep(300);
+    assert.equal(received.length, 3, "Cooldown must suppress rapid duplicate push");
+
+    // 2g. ORCHESTRATOR_WORKER=1 suppresses push on both PreToolUse and Stop
+    const workerAsk = await invokePushHook(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-worker",
+        cwd: projectDir,
+        toolCall: {
+          id: "ask_w",
+          name: "ask_question",
+          args: { questions: [{ question: "worker ask" }] },
+        },
+      },
+      { ORCHESTRATOR_WORKER: "1" },
+    );
+    assert.equal(workerAsk.decision, "allow");
+    await invokePushHook(
+      {
+        hookEventName: "Stop",
+        conversationId: "conv-worker",
+        terminationReason: "ERROR",
+        error: "worker error",
+        fullyIdle: true,
+        continuationActive: false,
+      },
+      { ORCHESTRATOR_WORKER: "1" },
+    );
+    await sleep(300);
+    assert.equal(received.length, 3, "ORCHESTRATOR_WORKER=1 must suppress pushes");
+
+    // 2h. Wakeup guard continuation Stop does NOT push even with minDurationSec: 0
+    fs.writeFileSync(
+      path.join(hookDataDir, "push-notify.json"),
+      JSON.stringify({
+        enabled: true,
+        channel: "bark",
+        barkTarget: `${baseUrl}/hookBarkKey`,
+        minDurationSec: 0,
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(hookDataDir, "watches", "latest-dispatch.json"),
+      JSON.stringify({
+        watchId: "batch_guard_push",
+        notifId: "batch:batch_guard_push",
+        kind: "batch",
+        batchId: "batch_guard_push",
+        taskIds: ["t1"],
+        title: "Guard Push",
+        createdAt: Date.now(),
+      }),
+      "utf8",
+    );
+    await invokePushHook({
+      hookEventName: "PostToolUse",
+      conversationId: "conv-guard",
+      toolCall: {
+        id: "t_disp",
+        name: "call_mcp_tool",
+        args: { ServerName: "ai-orchestrator_hub", ToolName: "dispatch_workers" },
+      },
+    });
+    const guardStop = await invokePushHook({
+      hookEventName: "Stop",
+      conversationId: "conv-guard",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      continuationActive: false,
+      cwd: projectDir,
+    });
+    assert.equal(guardStop.decision, "continue");
+    await sleep(300);
+    assert.equal(received.length, 3, "Wakeup guard continuation Stop must not push");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    try {
+      fs.rmSync(pushTempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     } catch { }
   }
 }

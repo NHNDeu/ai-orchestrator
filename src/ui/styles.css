@@ -1834,3 +1834,109 @@ button {
   color: var(--cx-fg);
   word-break: break-word;
 }
+
+/* Mobile Push Notification Settings */
+.push-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.push-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.push-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: var(--r-pill);
+  background: var(--cx-surface-2);
+  color: var(--cx-muted);
+}
+
+.push-pill.ok {
+  background: var(--cx-green-bg);
+  color: var(--cx-green);
+}
+
+.push-pill.warn {
+  background: var(--cx-amber-bg);
+  color: var(--cx-amber);
+}
+
+.push-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px;
+  border-radius: var(--r-md);
+  background: var(--cx-surface-2);
+  border: 1px solid var(--cx-border-subtle);
+}
+
+.push-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.push-field-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--cx-muted);
+}
+
+.push-field .input-compact,
+.push-field .select-compact {
+  width: 100%;
+  background-color: var(--cx-card);
+}
+
+.push-hint {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--cx-muted);
+}
+
+.push-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.push-actions {
+  display: flex;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.push-actions .btn {
+  flex: 1;
+}
+
+.push-feedback {
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  background: var(--cx-card);
+  border: 1px solid var(--cx-border-subtle);
+  color: var(--cx-muted);
+  word-break: break-word;
+}
+
+.push-feedback.ok {
+  background: var(--cx-green-bg);
+  border-color: rgba(13, 148, 72, 0.25);
+  color: var(--cx-green);
+}
+
+.push-feedback.err {
+  background: var(--cx-red-bg);
+  border-color: rgba(220, 56, 61, 0.25);
+  color: var(--cx-red);
+}

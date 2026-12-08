@@ -10,6 +10,13 @@ import {
 } from "./codex-runner.js";
 import { UuRemoteManager } from "./uu/manager.js";
 import { registerUuTools } from "./uu/tools.js";
+import {
+  getPushSnapshot,
+  isPushConfigured,
+  savePushConfig,
+  sendAndRecordPush,
+  type PushNotifyConfig,
+} from "./push-notify.js";
 
 const APP_URI = "ui://ai-orchestrator/dashboard.html";
 const INLINE_URI = "ui://ai-orchestrator/inline.html";
@@ -154,10 +161,16 @@ function formatTasksStatusText(
 async function main(): Promise<void> {
   const dataDir = parseDataDirArg(process.argv.slice(2));
   const orchestrator = new CodexOrchestrator(dataDir);
-  const uuManager = new UuRemoteManager(dataDir);
+  const uuManager = new UuRemoteManager(dataDir, (watchId, timeoutSec) =>
+    buildWatchCommand(dataDir, watchId, timeoutSec),
+  );
   const withUu = (snap: DashboardSnapshot): Record<string, unknown> => ({
     ...(snap as unknown as Record<string, unknown>),
     uu: uuManager.getCachedSnapshot(),
+  });
+  const withUiState = (snap: DashboardSnapshot): Record<string, unknown> => ({
+    ...withUu(snap),
+    push: getPushSnapshot(dataDir),
   });
 
   const server = new McpServer({
@@ -617,7 +630,7 @@ async function main(): Promise<void> {
       const snapshot = await orchestrator.getSnapshot({ includeLogs: true });
       return {
         content: [{ type: "text", text: "ok" }],
-        structuredContent: withUu(snapshot),
+        structuredContent: withUiState(snapshot),
       };
     },
   );
@@ -635,7 +648,7 @@ async function main(): Promise<void> {
       const snapshot = await orchestrator.getSnapshot({ includeLogs: true });
       return {
         content: [{ type: "text", text: "ok" }],
-        structuredContent: withUu(snapshot),
+        structuredContent: withUiState(snapshot),
       };
     },
   );
@@ -653,7 +666,7 @@ async function main(): Promise<void> {
       const snapshot = await orchestrator.getSnapshot({ includeLogs: true });
       return {
         content: [{ type: "text", text: "ok" }],
-        structuredContent: withUu(snapshot),
+        structuredContent: withUiState(snapshot),
       };
     },
   );
@@ -699,7 +712,7 @@ async function main(): Promise<void> {
       const snapshot = await orchestrator.getSnapshot({ includeLogs: true });
       return {
         content: [{ type: "text", text: "ok" }],
-        structuredContent: withUu(snapshot),
+        structuredContent: withUiState(snapshot),
       };
     },
   );
@@ -731,7 +744,7 @@ async function main(): Promise<void> {
       const snapshot = await orchestrator.getSnapshot({ includeLogs: true });
       return {
         content: [{ type: "text", text: "ok" }],
-        structuredContent: withUu(snapshot),
+        structuredContent: withUiState(snapshot),
       };
     },
   );
@@ -749,7 +762,117 @@ async function main(): Promise<void> {
       const snapshot = await orchestrator.getSnapshot({ includeLogs: true });
       return {
         content: [{ type: "text", text: "ok" }],
-        structuredContent: withUu(snapshot),
+        structuredContent: withUiState(snapshot),
+      };
+    },
+  );
+
+  server.registerTool(
+    "app_push",
+    {
+      title: "App: Configure and Test Mobile Push",
+      description: "Read, save, or test iPhone push notifications (Bark / Webhook) from the Dashboard UI.",
+      inputSchema: {
+        op: z.enum(["get", "save", "test"]),
+        enabled: z.boolean().optional(),
+        channel: z.enum(["bark", "webhook"]).optional(),
+        barkTarget: z.string().optional(),
+        barkServerUrl: z.string().optional(),
+        barkLevel: z.enum(["active", "timeSensitive", "passive", "critical"]).optional(),
+        barkSound: z.string().optional(),
+        barkGroup: z.string().optional(),
+        barkIcon: z.string().optional(),
+        webhookUrl: z.string().optional(),
+        webhookAuthHeader: z.string().optional(),
+        minDurationSec: z.number().min(0).max(3600).optional(),
+        notifyOnError: z.boolean().optional(),
+        notifyOnAskQuestion: z.boolean().optional(),
+        cooldownSec: z.number().min(0).max(300).optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      if (args.op === "get") {
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            push: getPushSnapshot(dataDir),
+          } as unknown as Record<string, unknown>,
+        };
+      }
+
+      const patch: Partial<PushNotifyConfig> = {};
+      if (args.enabled !== undefined) patch.enabled = args.enabled;
+      if (args.channel !== undefined) patch.channel = args.channel;
+      if (args.barkTarget !== undefined) patch.barkTarget = args.barkTarget;
+      if (args.barkServerUrl !== undefined) patch.barkServerUrl = args.barkServerUrl;
+      if (args.barkLevel !== undefined) patch.barkLevel = args.barkLevel;
+      if (args.barkSound !== undefined) patch.barkSound = args.barkSound;
+      if (args.barkGroup !== undefined) patch.barkGroup = args.barkGroup;
+      if (args.barkIcon !== undefined) patch.barkIcon = args.barkIcon;
+      if (args.webhookUrl !== undefined) patch.webhookUrl = args.webhookUrl;
+      if (args.webhookAuthHeader !== undefined) {
+        patch.webhookAuthHeader = args.webhookAuthHeader;
+      }
+      if (args.minDurationSec !== undefined) patch.minDurationSec = args.minDurationSec;
+      if (args.notifyOnError !== undefined) patch.notifyOnError = args.notifyOnError;
+      if (args.notifyOnAskQuestion !== undefined) {
+        patch.notifyOnAskQuestion = args.notifyOnAskQuestion;
+      }
+      if (args.cooldownSec !== undefined) patch.cooldownSec = args.cooldownSec;
+
+      if (args.op === "save") {
+        savePushConfig(dataDir, patch);
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ok: true,
+            push: getPushSnapshot(dataDir),
+          } as unknown as Record<string, unknown>,
+        };
+      }
+
+      if (Object.keys(patch).length > 0) {
+        savePushConfig(dataDir, patch);
+      }
+      const pushSnap = getPushSnapshot(dataDir);
+      const cfg = pushSnap.config;
+      if (!isPushConfigured(cfg)) {
+        const msg =
+          cfg.channel === "bark"
+            ? "请先填写有效的 Bark Key 或完整推送链接"
+            : "请先填写有效的 Webhook URL (http/https)";
+        return {
+          content: [{ type: "text", text: "not_configured" }],
+          structuredContent: {
+            ok: false,
+            testResult: {
+              ok: false,
+              channel: cfg.channel,
+              message: msg,
+              elapsedMs: 0,
+            },
+            push: pushSnap,
+          } as unknown as Record<string, unknown>,
+        };
+      }
+
+      const res = await sendAndRecordPush(dataDir, cfg, {
+        event: "test",
+        title: "🔔 Antigravity 测试通知",
+        subtitle: "AI Orchestrator · 推送已打通",
+        body: "你的 iPhone 已成功绑定完成提醒，Antigravity 任务结束后将自动推送至此设备。",
+        project: "AI Orchestrator",
+        timestamp: Date.now(),
+      });
+      return {
+        content: [{ type: "text", text: res.ok ? "ok" : "error" }],
+        structuredContent: {
+          ok: res.ok,
+          testResult: res,
+          push: getPushSnapshot(dataDir),
+        } as unknown as Record<string, unknown>,
       };
     },
   );
